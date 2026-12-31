@@ -36,15 +36,22 @@ import {
   type UsageRecord,
 } from './budget'
 import {
-  acquireCheckpointLock,
+  acquireRunLock,
+  assertCheckpointBinding,
+  assertReportPathBinding,
+  assertRunPathsSafe,
   createEmptyCheckpoint,
+  evalRepoRoot,
   loadCheckpoint,
+  normalizeRealPath,
   recordTaskState,
-  releaseCheckpointLock,
+  releaseRunLock,
+  resolveRunStatePaths,
   saveCheckpointAtomic,
   taskKey,
   type CheckpointMeta,
   type CheckpointState,
+  type RunStatePaths,
 } from './checkpoint'
 import { safeConfigSummary, type RealEvalConfig, type RealEvalMode } from './config'
 import {
@@ -57,6 +64,7 @@ import {
   type ProviderToolCall,
   type ProviderUsage,
 } from './provider-http'
+import { assessBudgetGuarantee, assertBudgetGuaranteeConfig } from './measurement'
 import { redactReport, redactText } from './redaction'
 import { createSideEffectFreeToolExecutor, createIsolatedTaskWorkspace } from './workspace'
 import { applyScenarioTurnSwitch, createScenarioToolSession } from '../scenario-tool-session'
@@ -171,6 +179,14 @@ export async function buildDryRunReport(
     isolated.cleanup()
     probeCleanupOk = true
   }
+  const dryRunGuarantee = assessBudgetGuarantee({
+    provider: config.provider,
+    model: config.model,
+    price: config.price,
+    maxCost: config.maxCost,
+    strict: config.strictBudget,
+    costGuarantee: config.costGuarantee,
+  })
   const inputOnlyCost =
     config.price && estimatedInputTokens > 0
       ? Number(
@@ -208,6 +224,11 @@ export async function buildDryRunReport(
             ? '未提供价格配置：不估算、不声称费用'
             : '输出 Token 与缓存单价可能未知，inputOnlyEstimate 仅按离线本地输入估算并排除输出/缓存，不是真实费用也不是预算硬上界',
       },
+      measurement: {
+        estimateLevel: 'estimated',
+        note: 'estimatedRequests / estimatedInputTokensLocalChars4 属 estimated 等级（本地 chars/4 估算，仅用于规划；真实执行使用 conservative 上界预留）',
+      },
+      guarantee: dryRunGuarantee,
     },
     safety: {
       realModelCalls: 0,
@@ -226,6 +247,7 @@ export async function buildDryRunReport(
       },
       sideEffectFreeTools: true,
       expectedRealModelCalls: 0,
+      budgetGuarantee: dryRunGuarantee,
       note: 'dry-run 仅生成本计划与预算检查，不发起任何网络请求；真实执行需用户显式授权',
     },
   }
@@ -448,6 +470,15 @@ export async function runRealEval(
     strict: config.strictBudget,
   }
   validateBudgetLimits(limits)
+  // 严格模式 + 费用上限必须显式声明保证等级（不得隐式降级、不得声称未验证的 Provider 计费硬上界）。
+  assertBudgetGuaranteeConfig({
+    provider: config.provider,
+    model: config.model,
+    price: config.price,
+    maxCost: config.maxCost,
+    strict: config.strictBudget,
+    costGuarantee: config.costGuarantee,
+  })
   const providerClient = options.providerClient ?? createHttpProviderClient()
   const fingerprint = configFingerprint(config)
   const budgetFp = budgetFingerprint(config)
@@ -464,7 +495,15 @@ export async function runRealEval(
     repeat: config.repeat,
   }
 
-  const lock = acquireCheckpointLock(config.checkpointPath, config.runId)
+  // runId 必须绑定到 stateDir 下的规范化路径：拒绝通过更换 checkpoint 路径重新获取预算。
+  const runPaths: RunStatePaths = resolveRunStatePaths(config.stateDir, config.runId)
+  assertCheckpointBinding(runPaths, config.checkpointPath)
+  const reportPath = normalizeRealPath(config.reportPath)
+  assertReportPathBinding(runPaths, reportPath)
+  const effectivePaths: RunStatePaths = { ...runPaths, reportPath }
+  assertRunPathsSafe(effectivePaths)
+  const checkpointPath = effectivePaths.checkpointPath
+  const lock = await acquireRunLock(effectivePaths)
   const requestsReport: Array<Record<string, unknown>> = []
   const tasksReport: Array<Record<string, unknown>> = []
   const warnings: string[] = []
@@ -473,28 +512,32 @@ export async function runRealEval(
   let cancelled = false
   let failedStop = false
   try {
-    if (!config.resume && existsSync(config.checkpointPath)) {
+    if (!config.resume && existsSync(checkpointPath)) {
       throw new Error(
         'checkpoint 已存在：未启用 resume 时禁止覆盖已有 run 的预算与进度（请使用 --resume 或新的 runId）',
       )
     }
     const checkpoint: CheckpointState = config.resume
-      ? loadCheckpoint(config.checkpointPath, meta)
+      ? loadCheckpoint(checkpointPath, meta)
       : createEmptyCheckpoint(meta)
-    const budget = new BudgetGuard(limits, checkpoint.budget)
+    const budget = new BudgetGuard(limits, checkpoint.budget, {
+      provider: config.provider,
+      model: config.model,
+      costGuarantee: config.costGuarantee,
+    })
     const reconciled = budget.reconcilePendingReservations()
     if (reconciled.reconciled > 0) {
       warnings.push(
         `恢复时发现 ${reconciled.reconciled} 个未确认预留请求（预留后/响应记账前中断），已按完整预留上界保守入账`,
       )
       checkpoint.budget = budget.exportState()
-      saveCheckpointAtomic(config.checkpointPath, checkpoint)
-    } else if (!existsSync(config.checkpointPath)) {
+      saveCheckpointAtomic(checkpointPath, checkpoint)
+    } else if (!existsSync(checkpointPath)) {
       checkpoint.budget = budget.exportState()
-      saveCheckpointAtomic(config.checkpointPath, checkpoint)
+      saveCheckpointAtomic(checkpointPath, checkpoint)
     } else {
       checkpoint.budget = budget.exportState()
-      saveCheckpointAtomic(config.checkpointPath, checkpoint)
+      saveCheckpointAtomic(checkpointPath, checkpoint)
     }
     if (budget.hasExceeded()) {
       stoppedByBudget = true
@@ -647,7 +690,7 @@ export async function runRealEval(
                 }
                 // 请求发送前：原子持久化预留（崩溃后未确认预留按上界入账）。
                 checkpoint.budget = budget.exportState()
-                saveCheckpointAtomic(config.checkpointPath, checkpoint)
+                saveCheckpointAtomic(checkpointPath, checkpoint)
                 taskRequests += 1
                 const started = Date.now()
                 const costBefore = budget.snapshot().cumulative.cost.amount
@@ -660,7 +703,7 @@ export async function runRealEval(
                     failureReason: failure.providerCode,
                   })
                   checkpoint.budget = budget.exportState()
-                  saveCheckpointAtomic(config.checkpointPath, checkpoint)
+                  saveCheckpointAtomic(checkpointPath, checkpoint)
                   const costAfter = budget.snapshot().cumulative.cost.amount
                   taskChargedInput += reservation.reservation.inputTokenUpperBound
                   taskChargedOutput += reservation.reservation.maxOutputTokens
@@ -733,7 +776,7 @@ export async function runRealEval(
                 })
                 const chargedRecord = settledRecords[0]
                 checkpoint.budget = budget.exportState()
-                saveCheckpointAtomic(config.checkpointPath, checkpoint)
+                saveCheckpointAtomic(checkpointPath, checkpoint)
                 const costAfter = budget.snapshot().cumulative.cost.amount
                 if (costAfter !== null && costBefore !== null) {
                   taskChargedCost += costAfter - costBefore
@@ -999,7 +1042,7 @@ export async function runRealEval(
               updatedAt: new Date().toISOString(),
             })
             checkpoint.budget = budget.exportState()
-            saveCheckpointAtomic(config.checkpointPath, checkpoint)
+            saveCheckpointAtomic(checkpointPath, checkpoint)
           } finally {
             isolated.cleanup()
           }
@@ -1059,7 +1102,13 @@ export async function runRealEval(
           persistedBeforeSend: true,
           pendingReservationsReconciledConservatively: true,
           strictBudget: config.strictBudget,
+          localTokenHardLimits: budgetSnapshot.reliability.localTokenHardLimits,
+          costGuarantee: budgetSnapshot.reliability.costGuarantee,
           costHardLimitReliable: budgetSnapshot.reliability.costHardLimitReliable,
+          providerUsageVerified: budgetSnapshot.reliability.providerUsageVerified,
+          missingPrices: budgetSnapshot.reliability.missingPrices,
+          unknownBillingItems: budgetSnapshot.reliability.unknownBillingItems,
+          measurement: budgetSnapshot.reliability.measurement,
           note: budgetSnapshot.reliability.note,
         },
         providerBilling: {
@@ -1079,7 +1128,7 @@ export async function runRealEval(
     }
     return redacted
   } finally {
-    releaseCheckpointLock(lock)
+    releaseRunLock(lock)
   }
 }
 
@@ -1101,7 +1150,8 @@ export function writeReportFile(path: string, report: RealEvalReport): void {
 }
 
 export function defaultDryRunReportPath(): string {
-  return resolve('../Nioma-doc/research/agent-eval/round24.3/dry-run-report.json')
+  // 锚定仓库根目录（不依赖进程 CWD），与默认评测状态目录保持一致。
+  return resolve(evalRepoRoot(), '../Nioma-doc/research/agent-eval/round24.3/dry-run-report.json')
 }
 
 export { redactText }

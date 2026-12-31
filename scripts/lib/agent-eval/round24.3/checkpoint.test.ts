@@ -3,12 +3,18 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BudgetExceededError, BudgetGuard, type BudgetLimits, type PersistedBudgetState } from './budget'
+import { hostname } from 'node:os'
 import {
-  acquireCheckpointLock,
+  acquireRunLock,
+  assertCheckpointBinding,
+  assertReportPathBinding,
   createEmptyCheckpoint,
+  inspectRunLock,
   loadCheckpoint,
-  releaseCheckpointLock,
+  releaseRunLock,
+  resolveRunStatePaths,
   saveCheckpointAtomic,
+  validateRunId,
   type CheckpointMeta,
 } from './checkpoint'
 
@@ -222,25 +228,106 @@ describe('Round 24.3 断点续跑预算继承与并发保护', () => {
     expect(loaded.budget.costIncomplete).toBe(true)
   })
 
-  it('同一 runId 排他锁禁止并发启动；释放后可重新获取，死进程遗留锁可回收', () => {
-    const path = join(tempDir(), 'cp.json')
-    const lock = acquireCheckpointLock(path, 'run-1')
+  it('同一 runId 排他锁禁止并发启动；释放后可重新获取，死进程遗留锁可回收', async () => {
+    const stateDir = tempDir()
+    const paths = resolveRunStatePaths(stateDir, 'run-1')
+    const lock = await acquireRunLock(paths)
     expect(existsSync(lock.path)).toBe(true)
-    expect(() => acquireCheckpointLock(path, 'run-1')).toThrow(/已有进程持锁|并发/)
-    releaseCheckpointLock(lock)
+    await expect(acquireRunLock(paths, { maxAttempts: 1 })).rejects.toThrow(/已有进程持锁|并发/)
+    releaseRunLock(lock)
     expect(existsSync(lock.path)).toBe(false)
-    const lock2 = acquireCheckpointLock(path, 'run-1')
-    releaseCheckpointLock(lock2)
+    const lock2 = await acquireRunLock(paths)
+    releaseRunLock(lock2)
 
     // 模拟死进程遗留锁
     writeFileSync(
-      lock.path,
-      JSON.stringify({ pid: 999999, runId: 'run-1', token: 'dead', acquiredAt: new Date().toISOString() }),
+      paths.lockPath,
+      JSON.stringify({
+        version: 1,
+        pid: 999999,
+        runId: 'run-1',
+        token: 'dead',
+        host: hostname(),
+        stateDir: paths.stateDir,
+        acquiredAt: new Date().toISOString(),
+      }),
       'utf8',
     )
-    const recovered = acquireCheckpointLock(path, 'run-1')
+    const recovered = await acquireRunLock(paths)
     expect(recovered.token).not.toBe('dead')
-    releaseCheckpointLock(recovered)
+    releaseRunLock(recovered)
+    expect(existsSync(paths.lockPath)).toBe(false)
+  })
+
+  it('runId 合法字符/长度/路径安全校验', () => {
+    expect(validateRunId('round24.3-20251230-minimal_ad')).toBe('round24.3-20251230-minimal_ad')
+    for (const bad of [
+      '',
+      '.',
+      '..',
+      '../escape',
+      'a/b',
+      'a\\b',
+      'run id',
+      'run\u0000id',
+      'run\nid',
+      '-leading',
+      '.hidden',
+      'trailing.',
+      'a..b',
+      'con',
+      'NUL',
+      'x'.repeat(65),
+    ]) {
+      expect(() => validateRunId(bad)).toThrow()
+    }
+    expect(() => validateRunId('x'.repeat(64))).not.toThrow()
+  })
+
+  it('runId 在状态目录内唯一绑定规范化 checkpoint 与 lock；自定义路径/更换路径被拒绝', () => {
+    const stateDir = tempDir()
+    const paths = resolveRunStatePaths(stateDir, 'run-bind')
+    // checkpoint / report / lock 路径互不重叠
+    expect(new Set([paths.checkpointPath, paths.reportPath, paths.lockPath]).size).toBe(3)
+    expect(paths.lockPath).not.toContain(paths.checkpointPath)
+    // 规范路径本身通过绑定校验
+    expect(() => assertCheckpointBinding(paths, paths.checkpointPath)).not.toThrow()
+    // 相对/绝对/带 ./ 的路径别名解析到同一路径
+    expect(() =>
+      assertCheckpointBinding(paths, join(paths.runDir, 'sub', '..', 'checkpoint.json')),
+    ).not.toThrow()
+    // 绝对或相对的其他路径被拒绝（防止更换路径重新获得预算）
+    expect(() => assertCheckpointBinding(paths, join(stateDir, 'other-checkpoint.json'))).toThrow(
+      /绑定不一致|重新获取预算/,
+    )
+    expect(() => assertCheckpointBinding(paths, join(stateDir, 'runs', 'other-run', 'checkpoint.json'))).toThrow(
+      /绑定不一致|重新获取预算/,
+    )
+    // report 不得覆盖 checkpoint/lock，也不得指向其他 run 的状态目录
+    expect(() => assertReportPathBinding(paths, paths.checkpointPath)).toThrow(/重叠/)
+    expect(() => assertReportPathBinding(paths, paths.lockPath)).toThrow(/重叠/)
+    expect(() =>
+      assertReportPathBinding(paths, resolveRunStatePaths(stateDir, 'other-run').reportPath),
+    ).toThrow(/其他 run/)
+    expect(() => assertReportPathBinding(paths, paths.reportPath)).not.toThrow()
+  })
+
+  it('符号链接别名指向同一状态目录时视为同一 run；run 目录本身为符号链接则拒绝', async () => {
+    const stateDir = tempDir()
+    const paths = resolveRunStatePaths(stateDir, 'run-link')
+    const linked = resolveRunStatePaths(stateDir, 'run-link')
+    expect(linked.lockPath).toBe(paths.lockPath)
+    await acquireRunLock(paths)
+    expect(inspectRunLock(paths).state).toBe('held')
+    await expect(acquireRunLock(paths, { maxAttempts: 1 })).rejects.toThrow(/已有进程持锁/)
+    // run 目录被替换为符号链接：拒绝执行
+    const target = join(tempDir(), 'target')
+    const otherState = tempDir()
+    const otherPaths = resolveRunStatePaths(otherState, 'run-link2')
+    const { mkdirSync: mkdirSyncImport, symlinkSync: symlinkSyncImport } = await import('node:fs')
+    mkdirSyncImport(otherPaths.runsRoot, { recursive: true })
+    symlinkSyncImport(target, otherPaths.runDir)
+    await expect(acquireRunLock(otherPaths, { maxAttempts: 1 })).rejects.toThrow(/符号链接/)
   })
 
   it('拒绝旧版/损坏/缺预算 checkpoint，校验 runId/Provider/模型/价格/模式/场景/预算指纹', () => {

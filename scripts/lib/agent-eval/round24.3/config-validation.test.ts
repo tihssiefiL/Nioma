@@ -127,10 +127,13 @@ describe('Round 24.3 配置边界与非法参数校验', () => {
         '10',
         '--currency',
         'CNY',
+        '--cost-guarantee',
+        'local-upper-bound',
       ],
       {},
     )
     expect(parsed.config.dryRun).toBe(true)
+    expect(parsed.config.costGuarantee).toBe('local-upper-bound')
     expect(parsed.config.modes).toEqual(['A', 'D'])
     expect(parsed.config.maxTotalTokens).toBe(12000)
     expect(parsed.config.strictBudget).toBe(true)
@@ -145,5 +148,83 @@ describe('Round 24.3 配置边界与非法参数校验', () => {
     expect(defaults.config.maxTotalTokens).toBe(
       defaults.config.maxInputTokens + defaults.config.maxOutputTokens,
     )
+  })
+})
+
+describe('Round 24.2.3 配置路径绑定与费用保证等级校验', () => {
+  it('严格模式 + 费用上限必须显式声明费用保证等级，不隐式降级', () => {
+    const base = [
+      '--price-input-per-mtok',
+      '1',
+      '--price-output-per-mtok',
+      '2',
+      '--price-cache-read-per-mtok',
+      '0.5',
+      '--price-cache-write-per-mtok',
+      '1',
+      '--max-cost',
+      '0.5',
+    ]
+    expect(() => parseRealEvalConfig(base, {})).toThrow(/严格模式拒绝|不会静默降级|未声明/)
+    // 声称 provider-verified 但 Provider 计量未校准 → 拒绝
+    expect(() => parseRealEvalConfig([...base, '--cost-guarantee', 'provider-verified'], {})).toThrow(
+      /未.*校准|无法确定费用硬上界|local-upper-bound/,
+    )
+    // 显式接受本地保守上界才允许
+    const ok = parseRealEvalConfig([...base, '--cost-guarantee', 'local-upper-bound'], {})
+    expect(ok.config.costGuarantee).toBe('local-upper-bound')
+    expect(ok.warnings.some((warning) => warning.includes('local-upper-bound'))).toBe(true)
+    expect(ok.warnings.some((warning) => warning.includes('未 verified'))).toBe(true)
+    // 非法取值
+    expect(() => parseRealEvalConfig([...base, '--cost-guarantee', 'whatever'], {})).toThrow(
+      ConfigError,
+    )
+  })
+
+  it('严格模式 + 费用上限缺少缓存单价/价格项时明确提示并拒绝', () => {
+    expect(() =>
+      parseRealEvalConfig(
+        [
+          '--price-input-per-mtok',
+          '1',
+          '--price-output-per-mtok',
+          '2',
+          '--max-cost',
+          '1',
+          '--cost-guarantee',
+          'local-upper-bound',
+        ],
+        {},
+      ),
+    ).toThrow(/cacheRead|cacheWrite|未知计费/)
+    const nonStrict = parseRealEvalConfig(
+      ['--non-strict-budget', '--price-input-per-mtok', '1', '--price-output-per-mtok', '2', '--max-cost', '1'],
+      {},
+    )
+    expect(nonStrict.config.costGuarantee).toBe('local-upper-bound')
+    expect(nonStrict.warnings.some((warning) => warning.includes('cacheRead'))).toBe(true)
+  })
+
+  it('runId / stateDir 校验与规范化路径绑定', () => {
+    for (const bad of ['', '../x', 'a/b', '.hidden', 'x'.repeat(65), 'con']) {
+      expect(() => parseRealEvalConfig(['--run-id', bad], {})).toThrow(ConfigError)
+    }
+    expect(() => parseRealEvalConfig(['--state-dir', '   '], {})).toThrow(ConfigError)
+    const parsed = parseRealEvalConfig(['--run-id', 'bind-run'], {})
+    expect(parsed.config.stateDir.length).toBeGreaterThan(0)
+    expect(parsed.config.checkpointPath).toContain('/runs/bind-run/checkpoint.json')
+    expect(parsed.config.reportPath).toBe(
+      parsed.config.checkpointPath.replace(/checkpoint\.json$/, 'report.json'),
+    )
+    // 状态目录不随 CWD 变化（相对路径锚定仓库根目录）
+    const viaEnv = parseRealEvalConfig([], { NIOMA_EVAL_STATE_DIR: parsed.config.stateDir })
+    expect(viaEnv.config.stateDir).toBe(parsed.config.stateDir)
+    // report 不得与 checkpoint 重叠
+    expect(() =>
+      parseRealEvalConfig(
+        ['--state-dir', parsed.config.stateDir, '--run-id', 'bind-run', '--report', parsed.config.checkpointPath],
+        {},
+      ),
+    ).toThrow(/重叠|不得/)
   })
 })

@@ -8,10 +8,20 @@
  * - 预留额度需在发送前由调用方原子写入 checkpoint；崩溃/中断后未确认预留按完整上界保守记账；
  * - Provider 未返回 usage、usage 异常、超时、响应中断时按预留上界保守记账，绝不按 0 成本继续；
  * - 价格未知且设置费用上限直接拒绝；未设置价格时不编造费用；
- * - 严格预算模式下，无法获得可靠输入上界或无法安全计费的请求直接拒绝；
+ * - 严格预算模式下，无法获得可靠输入上界或无法安全计费的请求直接拒绝，allowUnbounded 不得绕过；
+ * - 计量等级区分 estimated / conservative / verified：本地强制的是 conservative 上界，
+ *   未经验证的 Provider 不宣称具有可靠计费硬上界；
+ * - 缓存读取/写入与输入 Token 不得重复计费：Provider usage 归一为“总输入含缓存”，
+ *   结算按 nonCached = inputTokens - cacheRead - cacheWrite；不满足该不变量时按异常保守记账；
  * - 本地预算保护不等于 Provider 侧实际账单；Provider 侧以实际扣费/账单为准。
  */
-import type { PriceConfig } from './config'
+import type { PriceConfig, ProviderKind } from './config'
+import {
+  assessBudgetGuarantee,
+  type BudgetGuaranteeAssessment,
+  type CostGuaranteeMode,
+  type MeasurementLevel,
+} from './measurement'
 
 export type BudgetReason =
   | 'requests'
@@ -132,6 +142,14 @@ export interface BudgetSnapshot extends UsageTotals {
     hardLimitsReliable: boolean
     costHardLimitReliable: boolean
     inputBoundMethod: 'utf8-bytes-json-body-v1'
+    /** 本地请求/Token 硬限制的计量等级（当前恒为 conservative）。 */
+    localTokenHardLimits: MeasurementLevel
+    costGuarantee: CostGuaranteeMode
+    providerUsageVerified: boolean
+    missingPrices: string[]
+    unknownBillingItems: string[]
+    verificationBlockers: string[]
+    measurement: BudgetGuaranteeAssessment
     note: string
   }
 }
@@ -269,6 +287,13 @@ function emptyTotals(currency: string | null): UsageTotals {
   }
 }
 
+export interface BudgetGuardOptions {
+  provider?: ProviderKind
+  model?: string
+  /** 费用保证等级（显式声明；默认严格模式不声明费用保证，非严格模式为本地保守上界）。 */
+  costGuarantee?: CostGuaranteeMode
+}
+
 export class BudgetGuard {
   private requests = 0
   private inputTokens = 0
@@ -300,8 +325,20 @@ export class BudgetGuard {
   readonly limits: BudgetLimits
   readonly records: UsageRecord[] = []
 
-  constructor(limits: BudgetLimits, initialState?: PersistedBudgetState | null) {
+  private readonly providerKind: ProviderKind
+  private readonly modelName: string
+  private readonly costGuaranteeMode: CostGuaranteeMode
+
+  constructor(
+    limits: BudgetLimits,
+    initialState?: PersistedBudgetState | null,
+    options: BudgetGuardOptions = {},
+  ) {
     this.limits = { ...limits }
+    this.providerKind = options.provider ?? 'openai-compatible'
+    this.modelName = options.model ?? ''
+    this.costGuaranteeMode =
+      options.costGuarantee ?? (this.limits.strict === false ? 'local-upper-bound' : 'none')
     validateBudgetLimits(this.limits)
     const currency = this.limits.price?.currency ?? null
     this.costAmount = this.limits.price === null ? null : 0
@@ -632,16 +669,28 @@ export class BudgetGuard {
     }
     const bound = computeInputTokenUpperBound(input.serializedRequest)
     if (!bound.ok) {
-      if (this.strictBudget && input.allowUnbounded !== true) {
+      if (this.strictBudget) {
+        // 严格模式绝不接受 allowUnbounded 绕过：无法建立可靠输入上界即拒绝。
         this.setExceeded('unknown_input_bound', bound.reason)
-        throw new BudgetExceededError('unknown_input_bound', `严格预算拒绝：${bound.reason}`)
+        throw new BudgetExceededError(
+          'unknown_input_bound',
+          `严格预算拒绝：${bound.reason}（strict 模式下 allowUnbounded 无效）`,
+        )
+      }
+      if (input.allowUnbounded !== true) {
+        // 非严格模式也不得隐式降级：必须显式声明 allowUnbounded。
+        this.setExceeded('unknown_input_bound', bound.reason)
+        throw new BudgetExceededError(
+          'unknown_input_bound',
+          `无法建立可靠输入上界：${bound.reason}（非严格模式也需显式 allowUnbounded 才能按最小协议开销继续）`,
+        )
       }
       this.hardLimitsReliable = false
       if (this.limits.maxCost !== null) {
         this.setExceeded('cost', '无法建立可靠输入上界，不能声称费用硬限制成立')
         throw new BudgetExceededError('cost', '无法建立可靠输入上界，拒绝执行费用受限请求')
       }
-      // 无费用上限的非严格模式：只能按最小协议开销估算，且报告中不得声称硬限制成立。
+      // 显式 allowUnbounded 的非严格模式：按最小协议开销继续，报告中不得声称硬限制成立。
     }
     const inputUpper =
       bound.ok ? bound.bound : PROTOCOL_OVERHEAD_TOKENS
@@ -831,6 +880,16 @@ export class BudgetGuard {
     const outputTokens = Math.trunc(record.outputTokens as number)
     const cacheRead = Math.trunc(record.cacheReadTokens ?? 0)
     const cacheWrite = Math.trunc(record.cacheWriteTokens ?? 0)
+    if (cacheRead + cacheWrite > inputTokens) {
+      // 归一契约：inputTokens 必须包含缓存读取/写入；不满足则该 usage 不可信，
+      // 按预留上界保守记账，避免缓存项与输入项重复计费或漏计。
+      const conservative = this.applyConservativeCharge(
+        reservation,
+        'conservative_reservation',
+        `Provider usage 不一致：cacheRead(${cacheRead}) + cacheWrite(${cacheWrite}) 超过 inputTokens(${inputTokens})，按预留上界保守记账`,
+      )
+      return [conservative, record]
+    }
     let costDelta: number | null = null
     let incomplete = false
     if (this.limits.price !== null) {
@@ -1017,8 +1076,19 @@ export class BudgetGuard {
       reconciledPendingRequests: this.thisRunReconciledPending,
       conservativeRequests: this.thisRunConservativeRequests,
     }
+    const assessment: BudgetGuaranteeAssessment = assessBudgetGuarantee({
+      provider: this.providerKind,
+      model: this.modelName,
+      price: this.limits.price,
+      maxCost: this.limits.maxCost,
+      strict: this.strictBudget,
+      costGuarantee: this.costGuaranteeMode,
+    })
     const costHardLimitReliable =
-      this.limits.maxCost !== null && this.hardLimitsReliable && this.limits.price !== null
+      this.limits.maxCost !== null &&
+      this.limits.price !== null &&
+      this.hardLimitsReliable &&
+      assessment.costGuarantee === 'provider-verified'
     return {
       ...cumulative,
       limits: { ...this.limits },
@@ -1040,10 +1110,20 @@ export class BudgetGuard {
         hardLimitsReliable: this.hardLimitsReliable,
         costHardLimitReliable,
         inputBoundMethod: this.inputBoundMethod,
+        /** 本地请求/Token 硬限制的计量等级：conservative（非严格 + allowUnbounded 时为 false 可靠性）。 */
+        localTokenHardLimits: assessment.localTokenHardLimits as MeasurementLevel,
+        costGuarantee: assessment.costGuarantee,
+        providerUsageVerified: assessment.providerUsageVerified,
+        missingPrices: assessment.missingPrices,
+        unknownBillingItems: assessment.unknownBillingItems,
+        verificationBlockers: assessment.verificationBlockers,
+        measurement: assessment,
         note:
-          '本地预算保护：请求前按完整序列化请求体字节上界预留 + 实际 usage 结算 + 缺失/异常/中断保守记账；' +
+          '本地预算保护（conservative 计量等级：请求前按完整序列化请求体 UTF-8 字节上界预留 + 实际 usage 结算 + 缺失/异常/中断保守记账）；' +
           '不是 Provider 侧账单限额，Provider 侧实际扣费/限额以服务商为准' +
-          (costHardLimitReliable ? '' : '；当前配置下不声称费用硬限制成立'),
+          (costHardLimitReliable
+            ? ''
+            : '；Provider 计量未 verified，当前配置下不声称 Provider 计费硬上界成立'),
       },
       // 保持与旧字段兼容：顶层 usage 即整个 run 累计。
     }

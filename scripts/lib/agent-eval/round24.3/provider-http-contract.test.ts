@@ -6,6 +6,7 @@ import { serveLocalHttp, type LocalHttpServerHandle } from '../local-http-server
 import { createHttpProviderClient } from './provider-http'
 import { runRealEval } from './runner'
 import type { RealEvalConfig } from './config'
+import { resolveRunStatePaths } from './checkpoint'
 
 const servers: LocalHttpServerHandle[] = []
 const tmpDirs: string[] = []
@@ -45,6 +46,9 @@ function startServer(handler: (req: Request, body: unknown, hit: number) => Resp
 
 function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
   const dir = tempDir()
+  const runId = overrides.runId ?? `http-test-${Math.random().toString(36).slice(2, 10)}`
+  const stateDir = overrides.stateDir ?? dir
+  const paths = resolveRunStatePaths(stateDir, runId)
   return {
     dryRun: false,
     authorized: true,
@@ -64,11 +68,13 @@ function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
     timeoutMs: 1000,
     failStop: true,
     resume: false,
-    checkpointPath: join(dir, 'checkpoint.json'),
-    reportPath: join(dir, 'report.json'),
+    stateDir,
+    checkpointPath: paths.checkpointPath,
+    reportPath: paths.reportPath,
     workspaceRoot: null,
-    runId: `http-test-${Math.random().toString(36).slice(2, 10)}`,
+    runId,
     repeat: 1,
+    costGuarantee: 'none',
     ...overrides,
   }
 }
@@ -702,5 +708,76 @@ describe('Round 24.3 Provider HTTP 协议兼容性（本地 Mock Server，无外
     const request = report.requests?.[0] as Record<string, unknown>
     expect(request.errorCode).toBe('provider_invalid_json')
     expect(request.usageSource).toBe('conservative_reservation')
+  })
+
+  it('缓存与输入 Token 不重复计费：cached_tokens 超过 prompt_tokens 判为异常；Anthropic 归一后按非缓存输入计费', async () => {
+    // OpenAI：cached_tokens 是 prompt_tokens 的子集，超过 prompt_tokens 说明口径不一致
+    const overlapServer = startServer(() =>
+      openAiTextResponse('这个项目使用 Bun 运行时。', {
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        total_tokens: 120,
+        prompt_tokens_details: { cached_tokens: 120 },
+      }),
+    )
+    const overlapReport = await runRealEval(
+      baseConfig({
+        scenarios: ['simple_qa'],
+        modes: ['A'],
+        price: {
+          inputPerMillionTokens: 10,
+          outputPerMillionTokens: 20,
+          currency: 'CNY',
+          cacheReadPerMillionTokens: 5,
+          cacheWritePerMillionTokens: null,
+        },
+      }),
+      { env: envFor(overlapServer.baseUrl), sleep: async () => undefined },
+    )
+    const overlapRequest = overlapReport.requests?.[0] as Record<string, unknown>
+    expect(overlapRequest.usageAnomaly).toBe(true)
+    expect(overlapRequest.usageSource).toBe('conservative_reservation')
+    const overlapBudget = overlapReport.summary?.budget as {
+      cost: { known: boolean; upperBound: boolean }
+    }
+    expect(overlapBudget.cost.known).toBe(false)
+    expect(overlapBudget.cost.upperBound).toBe(true)
+
+    // Anthropic：input_tokens 不含缓存，归一为 totalInput 后
+    // nonCached = totalInput - cacheRead - cacheWrite = input_tokens，不重复计费
+    const anthropicServer = startServer(() =>
+      anthropicResponse([{ type: 'text', text: '完成。' }], 'end_turn', {
+        input_tokens: 60,
+        output_tokens: 20,
+        cache_read_input_tokens: 30,
+        cache_creation_input_tokens: 10,
+      }),
+    )
+    const anthropicReport = await runRealEval(
+      baseConfig({
+        provider: 'anthropic-messages',
+        scenarios: ['simple_qa'],
+        modes: ['A'],
+        price: {
+          inputPerMillionTokens: 10,
+          outputPerMillionTokens: 20,
+          currency: 'CNY',
+          cacheReadPerMillionTokens: 5,
+          cacheWritePerMillionTokens: 8,
+        },
+      }),
+      { env: envFor(anthropicServer.baseUrl), sleep: async () => undefined },
+    )
+    const anthropicRequest = anthropicReport.requests?.[0] as Record<string, unknown>
+    expect(anthropicRequest.inputTokens).toBe(100)
+    expect(anthropicRequest.cacheReadTokens).toBe(30)
+    expect(anthropicRequest.cacheWriteTokens).toBe(10)
+    expect(anthropicRequest.usageSource).toBe('provider_usage')
+    const anthropicBudget = anthropicReport.summary?.budget as {
+      cost: { amount: number; known: boolean; exact: boolean }
+    }
+    // nonCached=60*10 + cacheRead30*5 + cacheWrite10*8 + output20*20 = 600+150+80+400=1230 /1e6
+    expect(anthropicBudget.cost.amount).toBeCloseTo(0.00123, 12)
+    expect(anthropicBudget.cost.exact).toBe(true)
   })
 })

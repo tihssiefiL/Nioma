@@ -21,6 +21,12 @@ export interface ProviderUsage {
   rawInputTokens?: number | null
   providerReportedTotalTokens?: number | null
   reasoningTokens?: number | null
+  /**
+   * inputTokens 语义（防止缓存与输入重复计费）：
+   * - includes-cache-tokens：inputTokens 已包含 cacheRead/cacheWrite（本适配器统一归一口径）；
+   * - excludes-cache-tokens：inputTokens 不含缓存项（未归一，仅出现在未知实现中，预算层按异常处理）。
+   */
+  inputTokenSemantics?: 'includes-cache-tokens' | 'excludes-cache-tokens'
 }
 
 export interface ProviderToolCall {
@@ -447,6 +453,9 @@ function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
   if (details && details.cached_tokens !== undefined) {
     cached = finiteNonNegative(details.cached_tokens)
     if (cached === null) anomaly = true
+    // OpenAI 语义：cached_tokens 是 prompt_tokens 的子集；超过 prompt_tokens 说明该实现口径不一致，
+    // 不能安全拆分缓存/非缓存输入（避免重复计费），标记异常走保守记账。
+    if (cached !== null && prompt !== null && cached > prompt) anomaly = true
   }
   if (details && unknownBillingFields(details, ['cached_tokens']).length > 0) anomaly = true
   const completionDetails = asObject(usage.completion_tokens_details)
@@ -484,6 +493,7 @@ function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
     rawInputTokens: prompt,
     providerReportedTotalTokens: total,
     reasoningTokens: reasoning,
+    inputTokenSemantics: 'includes-cache-tokens',
   }
 }
 
@@ -537,7 +547,8 @@ function parseAnthropicUsage(rawUsage: unknown): ProviderUsage {
   ) {
     anomaly = true
   }
-  // Anthropic input_tokens 不含缓存读取/写入；预算按总输入 token 计。
+  // Anthropic input_tokens 不含缓存读取/写入；适配器归一为“总输入含缓存”，
+  // 预算层按 nonCached = inputTokens - cacheRead - cacheWrite 计费，避免缓存项被重复计费。
   const totalInput =
     rawInput !== null && !anomaly
       ? rawInput + (cacheRead ?? 0) + (cacheWrite ?? 0)
@@ -551,6 +562,7 @@ function parseAnthropicUsage(rawUsage: unknown): ProviderUsage {
     usageAnomaly: anomaly,
     rawInputTokens: rawInput,
     providerReportedTotalTokens: null,
+    inputTokenSemantics: 'includes-cache-tokens',
   }
 }
 

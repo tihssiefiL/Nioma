@@ -2,11 +2,27 @@
  * Round 24.3 真实评测配置（默认 dry-run；真实执行必须显式授权）。
  * 不在配置中保存 API Key（只从环境变量读取，报告不输出）。
  */
+import { isAbsolute, resolve } from 'node:path'
 import { ROUND_2421_SCENARIOS } from '../round24.2.1/scenarios'
 import { validateBudgetLimits, validatePriceConfig } from './budget'
+import {
+  assertCheckpointBinding,
+  assertReportPathBinding,
+  evalRepoRoot,
+  normalizeRealPath,
+  resolveEvalStateDir,
+  resolveRunStatePaths,
+  validateRunId,
+} from './checkpoint'
+import {
+  assertBudgetGuaranteeConfig,
+  type CostGuaranteeMode,
+  type MeasurementLevel,
+} from './measurement'
 
 export type RealEvalMode = 'A' | 'B' | 'C' | 'D'
 export type ProviderKind = 'openai-compatible' | 'anthropic-messages'
+export type { CostGuaranteeMode, MeasurementLevel }
 
 export interface PriceConfig {
   inputPerMillionTokens: number
@@ -37,11 +53,19 @@ export interface RealEvalConfig {
   timeoutMs: number
   failStop: boolean
   resume: boolean
+  /**
+   * 评测状态目录（规范化绝对路径，锚定仓库根目录而非 CWD）。
+   * 每个 runId 在该目录下唯一对应 runs/<runId>/ 的规范化预算状态与排他锁。
+   */
+  stateDir: string
+  /** 规范化 checkpoint 路径：固定为 <stateDir>/runs/<runId>/checkpoint.json，不可通过 CLI 更换。 */
   checkpointPath: string
   reportPath: string
   workspaceRoot: string | null
   runId: string
   repeat: number
+  /** 费用保证等级（显式声明，不隐式降级）：none / local-upper-bound / provider-verified。 */
+  costGuarantee: CostGuaranteeMode
 }
 
 export interface ParsedConfigResult {
@@ -231,11 +255,75 @@ export function parseRealEvalConfig(
   const strictBudget = !has('non-strict-budget')
   const failStop = !has('no-fail-stop')
   const resume = !has('no-resume')
-  const runId = get('run-id') ?? `round24.3-${now.toISOString().replace(/[:.]/g, '-')}`
-  const checkpointPath =
-    get('checkpoint') ?? `../Nioma-doc/research/agent-eval/round24.3/checkpoint-${runId}.json`
-  const reportPath =
-    get('report') ?? `../Nioma-doc/research/agent-eval/round24.3/report-${runId}.json`
+
+  const costGuaranteeRaw = get('cost-guarantee')
+  let costGuarantee: CostGuaranteeMode
+  if (costGuaranteeRaw === undefined) {
+    costGuarantee = strictBudget ? 'none' : 'local-upper-bound'
+  } else if (
+    costGuaranteeRaw === 'none' ||
+    costGuaranteeRaw === 'local-upper-bound' ||
+    costGuaranteeRaw === 'provider-verified'
+  ) {
+    costGuarantee = costGuaranteeRaw
+  } else {
+    throw new ConfigError(
+      `--cost-guarantee 取值非法：${costGuaranteeRaw}（允许 none / local-upper-bound / provider-verified）`,
+    )
+  }
+
+  const runIdRaw = get('run-id') ?? `round24.3-${now.toISOString().replace(/[:.]/g, '-')}`
+  let runId: string
+  try {
+    runId = validateRunId(runIdRaw)
+  } catch (error) {
+    throw new ConfigError(error instanceof Error ? error.message : String(error))
+  }
+
+  const anchorFromRepo = (value: string): string =>
+    isAbsolute(value) ? value : resolve(evalRepoRoot(), value)
+
+  let stateDir: string
+  try {
+    const configuredStateDir = get('state-dir')
+    if (configuredStateDir !== undefined && configuredStateDir.trim().length === 0) {
+      throw new Error('评测状态目录不能为空白')
+    }
+    stateDir = resolveEvalStateDir(
+      configuredStateDir === undefined ? undefined : anchorFromRepo(configuredStateDir),
+      env,
+    )
+  } catch (error) {
+    throw new ConfigError(
+      `评测状态目录无效：${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+
+  const runPaths = resolveRunStatePaths(stateDir, runId)
+
+  // 自定义 checkpoint 不得绕过已有 runId 的预算绑定。
+  const requestedCheckpoint = get('checkpoint')
+  if (requestedCheckpoint !== undefined) {
+    try {
+      assertCheckpointBinding(runPaths, anchorFromRepo(requestedCheckpoint))
+    } catch (error) {
+      throw new ConfigError(error instanceof Error ? error.message : String(error))
+    }
+  }
+  const checkpointPath = runPaths.checkpointPath
+
+  const requestedReport = get('report')
+  let reportPath = runPaths.reportPath
+  if (requestedReport !== undefined) {
+    const anchoredReport = anchorFromRepo(requestedReport)
+    try {
+      // checkpoint、report 与 lock 路径不得相互覆盖（含相对路径/符号链接别名）。
+      reportPath = normalizeRealPath(anchoredReport)
+      assertReportPathBinding(runPaths, reportPath)
+    } catch (error) {
+      throw new ConfigError(error instanceof Error ? error.message : String(error))
+    }
+  }
   const workspaceRoot = get('workspace-root') ?? null
   if (workspaceRoot !== null && !env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT) {
     warnings.push('默认拒绝自定义 workspace-root；仅隔离临时目录可用（未设置 NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT）')
@@ -260,11 +348,13 @@ export function parseRealEvalConfig(
     timeoutMs,
     failStop,
     resume,
+    stateDir,
     checkpointPath,
     reportPath,
     workspaceRoot: env.NIOMA_EVAL_ALLOW_CUSTOM_WORKSPACE_ROOT ? workspaceRoot : null,
     runId,
     repeat,
+    costGuarantee,
   }
   try {
     validateBudgetLimits({
@@ -278,6 +368,30 @@ export function parseRealEvalConfig(
     })
   } catch (error) {
     throw new ConfigError(error instanceof Error ? error.message : String(error))
+  }
+  let assessment
+  try {
+    assessment = assertBudgetGuaranteeConfig({
+      provider: config.provider,
+      model: config.model,
+      price: config.price,
+      maxCost: config.maxCost,
+      strict: config.strictBudget,
+      costGuarantee: config.costGuarantee,
+    })
+  } catch (error) {
+    throw new ConfigError(error instanceof Error ? error.message : String(error))
+  }
+  warnings.push(
+    `预算保证等级：${assessment.claim}（Provider 计量未 verified：未执行真实调用校准）`,
+  )
+  if (assessment.missingPrices.length > 0 && config.price !== null) {
+    warnings.push(
+      `价格配置缺少缓存单价项：${assessment.missingPrices.join('/')}（不提供价格时不计算/不编造费用；缺失缓存单价时按已知最高单价保守上界计费）`,
+    )
+  }
+  if (assessment.unknownBillingItems.length > 0 && config.maxCost !== null) {
+    warnings.push(`存在未验证计费项（费用上限仅按本地保守上界折算）：${assessment.unknownBillingItems.join('；')}`)
   }
   return { config, warnings }
 }
@@ -309,5 +423,9 @@ export function safeConfigSummary(config: RealEvalConfig): Record<string, unknow
     resume: config.resume,
     repeat: config.repeat,
     runId: config.runId,
+    stateDir: config.stateDir,
+    checkpointPath: config.checkpointPath,
+    reportPath: config.reportPath,
+    costGuarantee: config.costGuarantee,
   }
 }

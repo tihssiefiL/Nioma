@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ConfigError, parseRealEvalConfig, safeConfigSummary, type RealEvalConfig } from './config'
 import { BudgetExceededError, BudgetGuard } from './budget'
-import { createEmptyCheckpoint, loadCheckpoint, saveCheckpointAtomic, type CheckpointMeta } from './checkpoint'
+import { createEmptyCheckpoint, loadCheckpoint, resolveRunStatePaths, saveCheckpointAtomic, type CheckpointMeta } from './checkpoint'
 import { redactReport, redactText } from './redaction'
 import { createIsolatedTaskWorkspace } from './workspace'
 import { buildDryRunReport, runRealEval } from './runner'
@@ -20,6 +20,9 @@ afterEach(() => {
 })
 
 function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
+  const stateDir = overrides.stateDir ?? tempDir()
+  const runId = overrides.runId ?? 'test-run'
+  const paths = resolveRunStatePaths(stateDir, runId)
   return {
     dryRun: false,
     authorized: true,
@@ -39,11 +42,13 @@ function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
     timeoutMs: 1000,
     failStop: true,
     resume: false,
-    checkpointPath: join(tempDir(), 'checkpoint.json'),
-    reportPath: join(tempDir(), 'report.json'),
+    stateDir,
+    checkpointPath: paths.checkpointPath,
+    reportPath: paths.reportPath,
     workspaceRoot: null,
-    runId: 'test-run',
+    runId,
     repeat: 1,
+    costGuarantee: 'none',
     ...overrides,
   }
 }
@@ -86,12 +91,32 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
           '2',
           '--price-output-per-mtok',
           '8',
+          '--price-cache-read-per-mtok',
+          '0.5',
+          '--price-cache-write-per-mtok',
+          '2',
+          '--max-cost',
+          '3',
+          '--cost-guarantee',
+          'local-upper-bound',
+        ],
+        {},
+      ),
+    ).not.toThrow()
+    // 严格模式 + 费用上限未声明保证等级：显式拒绝，不隐式降级
+    expect(() =>
+      parseRealEvalConfig(
+        [
+          '--price-input-per-mtok',
+          '2',
+          '--price-output-per-mtok',
+          '8',
           '--max-cost',
           '3',
         ],
         {},
       ),
-    ).not.toThrow()
+    ).toThrow(/严格模式拒绝|未声明/)
     expect(() => parseRealEvalConfig(['--modes', 'Z'], {})).toThrow(ConfigError)
   })
 
@@ -241,12 +266,11 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
 
   it('真实执行注入 Mock Provider：记录实际 usage/缓存/延迟，预算停止、断点续跑与脱敏', async () => {
     const dir = tempDir()
-    const checkpointPath = join(dir, 'cp.json')
     const config = baseConfig({
       scenarios: ['simple_qa', 'pure_chat'],
       maxRequests: 1,
       resume: true,
-      checkpointPath,
+      stateDir: dir,
       price: {
         inputPerMillionTokens: 2,
         outputPerMillionTokens: 8,
@@ -273,6 +297,7 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
         }
       },
     }
+    const checkpointPath = config.checkpointPath
     const env = {
       NIOMA_EVAL_API_KEY: 'sk-unit-test-secret-1234567890',
       NIOMA_EVAL_BASE_URL: 'https://example.invalid/v1',
@@ -317,10 +342,8 @@ describe('Round 24.3 真实评测准备（默认 dry-run 与硬预算）', () =>
   })
 
   it('真实执行超时/失败停止后不再继续后续任务', async () => {
-    const dir = tempDir()
     const config = baseConfig({
       scenarios: ['simple_qa', 'pure_chat'],
-      checkpointPath: join(dir, 'cp.json'),
       failStop: true,
     })
     let callCount = 0

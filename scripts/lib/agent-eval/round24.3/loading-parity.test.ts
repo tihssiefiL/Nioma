@@ -13,6 +13,7 @@ import { serveLocalHttp, type LocalHttpServerHandle } from '../local-http-server
 import { ToolLoadingSession } from '../tool-loading-session'
 import { runRealEval } from './runner'
 import type { RealEvalConfig } from './config'
+import { resolveRunStatePaths } from './checkpoint'
 
 const servers: LocalHttpServerHandle[] = []
 const tmpDirs: string[] = []
@@ -29,6 +30,9 @@ function tempDir(): string {
 
 function realConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
   const dir = tempDir()
+  const runId = overrides.runId ?? `parity-${Math.random().toString(36).slice(2, 10)}`
+  const stateDir = overrides.stateDir ?? dir
+  const paths = resolveRunStatePaths(stateDir, runId)
   return {
     dryRun: false,
     authorized: true,
@@ -48,11 +52,13 @@ function realConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
     timeoutMs: 2000,
     failStop: true,
     resume: false,
-    checkpointPath: join(dir, 'checkpoint.json'),
-    reportPath: join(dir, 'report.json'),
+    stateDir,
+    checkpointPath: paths.checkpointPath,
+    reportPath: paths.reportPath,
     workspaceRoot: null,
-    runId: `parity-${Math.random().toString(36).slice(2, 10)}`,
+    runId,
     repeat: 1,
+    costGuarantee: 'none',
     ...overrides,
   }
 }

@@ -6,6 +6,7 @@ import type { BudgetLimits, PersistedBudgetState } from './budget'
 import {
   createEmptyCheckpoint,
   loadCheckpoint,
+  resolveRunStatePaths,
   saveCheckpointAtomic,
   type CheckpointMeta,
 } from './checkpoint'
@@ -26,6 +27,9 @@ function tempDir(): string {
 
 function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
   const dir = tempDir()
+  const runId = overrides.runId ?? `recovery-${Math.random().toString(36).slice(2, 10)}`
+  const stateDir = overrides.stateDir ?? dir
+  const paths = resolveRunStatePaths(stateDir, runId)
   return {
     dryRun: false,
     authorized: true,
@@ -45,11 +49,13 @@ function baseConfig(overrides: Partial<RealEvalConfig> = {}): RealEvalConfig {
     timeoutMs: 1000,
     failStop: true,
     resume: true,
-    checkpointPath: join(dir, 'checkpoint.json'),
-    reportPath: join(dir, 'report.json'),
+    stateDir,
+    checkpointPath: paths.checkpointPath,
+    reportPath: paths.reportPath,
     workspaceRoot: null,
-    runId: `recovery-${Math.random().toString(36).slice(2, 10)}`,
+    runId,
     repeat: 1,
+    costGuarantee: 'none',
     ...overrides,
   }
 }
@@ -234,6 +240,7 @@ describe('Round 24.3 断点续跑集成（runRealEval）', () => {
       scenarios: ['simple_qa'],
       price,
       maxCost: 100,
+      costGuarantee: 'local-upper-bound',
     })
     seedCheckpoint(config, {
       requests: 1,
