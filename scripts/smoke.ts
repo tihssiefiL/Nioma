@@ -13,6 +13,7 @@ for (const [key, value] of Object.entries(process.env)) {
   if (value !== undefined) env[key] = value
 }
 env.NIOMA_HOME = home
+env.NIOMA_E2E_BACKGROUND ??= '1'
 // 启动时的自动查新会把界面跳到「设置 → 关于」：冒烟要的是确定性，关掉联网检查。
 env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
@@ -133,10 +134,17 @@ async function checkColdBootQuit(): Promise<void> {
 
 try {
   const page = await app.firstWindow()
+  if (env.NIOMA_E2E_BACKGROUND === '1' && await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows().some(win => win.isVisible() || win.isFocused())
+  )) throw new Error('后台冒烟测试不应显示或聚焦主窗口')
   await page.waitForLoadState('domcontentloaded')
 
   const title = await page.title()
   const pong = await page.evaluate('window.nioma.ping()')
+  const sdk = await page.evaluate(() => window.nioma.piSdk({ action: 'status' }))
+  if (!sdk.builtin || sdk.current !== sdk.builtin || sdk.selected !== sdk.current || sdk.policy !== 'off') {
+    throw new Error('首次启动应使用内置 Pi SDK，默认关闭自动更新')
+  }
   const runtime = (await page.evaluate('window.nioma.runtimeState()')) as { status?: string }
 
   // --- First-run onboarding: no channels seeded, wizard must appear ---------
@@ -195,6 +203,12 @@ try {
     throw new Error(`Chat 标签新建应为 general + agent，实际 ${String(newest.mode)}`)
   }
   if (newest.tools === 'off') throw new Error('Chat 标签新建默认应开启工具（auto）')
+
+  await page.getByRole('button', { name: /^任务中心/ }).click()
+  await page.getByText('任务中心 · Chat').waitFor({ timeout: 5000 })
+  await page.evaluate(() => window.nioma.agent.jobs(null))
+  await page.keyboard.press('Escape')
+  await page.getByText('任务中心 · Chat').waitFor({ state: 'hidden', timeout: 5000 })
 
   // 切到 Agent 标签：标签按 sessionScopeOf 分流，滑块要真的动而不是瞬移。
   await page.getByRole('button', { name: 'Agent', exact: true }).click()
@@ -1533,6 +1547,22 @@ try {
   await review.locator('.git-branch').filter({ hasText: 'test/isolated' }).waitFor()
   if (git('branch', '--show-current').trim() !== branch) throw new Error('独立工作区切换了原分支')
   console.log('git graph, split and worktree session: ok')
+  await review.evaluate(async () => {
+    const sessions = await window.nioma.session.list()
+    const project = sessions.find(s => s.projectId && s.mode === 'agent' && s.scope !== 'general')
+    const general = sessions.find(s => s.scope === 'general')
+    if (!project || !general) throw new Error('任务中心缺少跨范围测试会话')
+    for (const [scope, sessionId] of [[null, project.id], [project.projectId, general.id]] as const) {
+      try {
+        await window.nioma.agent.cancelJob(scope, sessionId, 'smoke-nonexistent-job')
+      } catch (error) {
+        if (String(error).includes('后台作业与项目不匹配')) continue
+        throw error
+      }
+      throw new Error('任务中心未拒绝跨范围停止作业')
+    }
+  })
+  console.log('task center scope isolation: ok')
   // 第四、五阶段：贮藏往返、冲突解决与已合入的独立工作区清理。
   const gitButton = (name: string) => review.getByRole('button', { name, exact: true })
   const managerButton = (name: string) => review.locator('.git-tools').getByRole('button', { name, exact: true })

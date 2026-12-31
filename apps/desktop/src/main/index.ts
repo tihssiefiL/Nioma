@@ -1,4 +1,4 @@
-import './bootstrap'
+import { backgroundTest } from './bootstrap'
 import { startHangLog, tracePhase } from './services/hang-log'
 import { PiManager } from './services/pi-manager'
 import { registerPiSdk } from './ipc/pi-sdk'
@@ -255,6 +255,7 @@ let registeredSummon: string | null = null
 let uiPrefs: UiPrefsStore | null = null
 
 function summonWindow(): void {
+  if (backgroundTest) return
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (!mainWindowInitialized) {
       pendingWindowWake = true
@@ -331,6 +332,7 @@ function createWindow(): BrowserWindow {
         )
       : null
   const win = new BrowserWindow({
+    ...(backgroundTest ? { show: false, focusable: false } : {}),
     width: storedBounds?.width ?? 1200,
     height: storedBounds?.height ?? 800,
     ...(storedPosition ?? {}),
@@ -344,6 +346,7 @@ function createWindow(): BrowserWindow {
       : {}),
     backgroundColor: windowBackgroundColor(),
     webPreferences: {
+      ...(backgroundTest ? { backgroundThrottling: false } : {}),
       preload: join(__dirname, '../preload/index.js'),
       additionalArguments: process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : [],
       contextIsolation: true,

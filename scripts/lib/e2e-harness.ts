@@ -396,6 +396,7 @@ export function prepareHarness(options: HarnessOptions): Harness {
     // 本机 inspector / 本地代理请求不被外部 HTTP 代理劫持；只修改子进程环境。
     ensureLocalhostNoProxy(env)
     env.NIOMA_HOME = home
+    env.NIOMA_E2E_BACKGROUND ??= '1'
     // Electron userData 也放在隔离 home 内，避免受限环境无法写系统 Application Support。
     env.NIOMA_E2E_USER_DATA_DIR = join(home, 'electron-user-data')
     // 启动自动查新发现新版会把界面带到「设置 → 关于」，脚本都从对话页出发，这里关掉。

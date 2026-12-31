@@ -36,6 +36,9 @@ const packagedExe =
     ? resolve(process.argv[exeFlagIndex + 1]!)
     : undefined
 
+// 单实例用例需要真实显示、最小化和唤起窗口。
+process.env.NIOMA_E2E_BACKGROUND = '0'
+
 function electronLaunchOptions(env: Record<string, string>): Parameters<typeof electron.launch>[0] {
   return packagedExe
     ? { executablePath: packagedExe, args: [MOCK_KEYCHAIN], env }

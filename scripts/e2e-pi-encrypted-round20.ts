@@ -558,7 +558,7 @@ function transcriptSummary(loaded: {
 const harness: Harness = prepareHarness({
   prefix: 'e2e-pi-enc-r20',
   noCredentials: true,
-  ready: { selector: '.composer-send' },
+  ready: { selector: '.app .workspace' },
   projectFiles: {
     'sample.txt': '样例文件内容 E2E_SAMPLE_MARKER\n',
     'large.txt':
@@ -705,6 +705,10 @@ async function waitForMockRequest(
   throw new Error('等待 Mock Provider 请求超时')
 }
 
+function turnFailure(turn: Record<string, any>): string {
+  return [turn.error?.code, turn.error?.rawCode, turn.error?.raw, turn.text].filter(Boolean).join(' ')
+}
+
 async function main(): Promise<void> {
   const testKey = randomBytes(32).toString('hex')
   harness.env.NIOMA_ENCRYPTION_EXPERIMENT = '1'
@@ -719,6 +723,8 @@ async function main(): Promise<void> {
       retry: { enabled: false },
     }),
   )
+  // 在加密初始化前移除测试夹具生成的空白明文项目，模拟首次启动。
+  rmSync(join(harness.home, 'projects.json'), { force: true })
   const seeded = resolveEncryptedStorageExperiment({
     env: {
       NIOMA_HOME: harness.home,
@@ -743,7 +749,6 @@ async function main(): Promise<void> {
     modelId: '',
     mode: 'agent',
   })
-  rmSync(join(harness.home, 'projects.json'), { force: true })
   writeFileSync(
     join(harness.home, 'ui.json'),
     JSON.stringify({
@@ -1515,9 +1520,9 @@ async function main(): Promise<void> {
     )
     return {
       turnStatus: failedTurn.status,
-      turnText: String(failedTurn.text ?? '').slice(0, 300),
+      turnText: turnFailure(failedTurn).slice(0, 300),
       failedWithExplicitCode: /PI_TRANSCRIPT_(CORRUPT|READ_FAILED|TRUNCATED|KEY_UNAVAILABLE)/.test(
-        String(failedTurn.text ?? ''),
+        turnFailure(failedTurn),
       ),
     }
   })()
@@ -1563,13 +1568,13 @@ async function main(): Promise<void> {
       corruptCase.turnStatus === 'failed' &&
       corruptCase.failedWithExplicitCode === true &&
       missingMarkerTurn.status === 'failed' &&
-      /PI_TRANSCRIPT_(CORRUPT|MISSING)/.test(String(missingMarkerTurn.text ?? '')) &&
+      /PI_TRANSCRIPT_(CORRUPT|MISSING)/.test(turnFailure(missingMarkerTurn)) &&
       recoveredTurn.status === 'done' &&
       transcriptSummary(recoveredLoaded).toolPairsComplete === true,
     ciphertextCorruption: corruptCase,
     markerMissing: {
       turnStatus: missingMarkerTurn.status,
-      turnText: String(missingMarkerTurn.text ?? '').slice(0, 300),
+      turnText: turnFailure(missingMarkerTurn).slice(0, 300),
     },
     recoveredAfterRestore: {
       turnStatus: recoveredTurn.status,

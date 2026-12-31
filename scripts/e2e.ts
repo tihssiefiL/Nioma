@@ -171,6 +171,7 @@ for (const [key, value] of Object.entries(process.env)) {
   if (value !== undefined) env[key] = value
 }
 env.NIOMA_HOME = home
+env.NIOMA_E2E_BACKGROUND ??= '1'
 // 同 smoke：启动自动查新会跳走界面，e2e 的断言都从对话页出发。
 env.NIOMA_DISABLE_UPDATE_CHECK = '1'
 
@@ -1164,6 +1165,8 @@ try {
     )
     throw new Error(`turn9 未进入 streaming，现场 state=${dump}`)
   }
+  await page.keyboard.press('Escape')
+  await page.getByText('再按一次 Esc 停止当前运行', { exact: true }).waitFor({ timeout: 2000 })
   await page.keyboard.press('Escape')
   try {
     await page.waitForFunction(

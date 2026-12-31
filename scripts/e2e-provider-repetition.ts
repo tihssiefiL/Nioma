@@ -351,6 +351,14 @@ const responder: MockResponder = async ({ body }) => {
     if (isRecovery) return { type: 'text', text: 'R19 旧历史继续完成' }
     return { type: 'text', text: 'R19 原始正常回复（稍后改为旧版 RUN_FAILED）' }
   }
+  if (text.includes('R21_HISTORY_REP')) return repetitionText('R21 历史中断')
+  if (text.includes('R21_NORMAL_AFTER')) {
+    return { type: 'text', text: 'R21 后续正常对话完成' }
+  }
+  if (text.includes('R22_CONTINUE_STATUS')) {
+    if (isRecovery) return { type: 'text', text: 'R22 继续完成（仅一次）' }
+    return repetitionText('R22 首次中断')
+  }
   if (text.includes('R20_NORMAL')) {
     if (toolCount === 0) {
       return {
@@ -933,6 +941,58 @@ try {
       r19Continue.status === 'done' &&
       r19Continue.text.includes('R19 旧历史继续完成'),
     `patched=${patched} category=${r19LegacyCategory} ui=${r19LegacyUi.slice(0, 160)}`,
+  )
+
+  // R21：历史中断后出现正常对话 → 旧错误不再显示继续按钮，仍保留详情/诊断复制。
+  const r21First = await sendAndWait(page, 'default', 'R21_HISTORY_REP 历史中断')
+  const r21Normal = await sendAndWait(page, 'default', 'R21_NORMAL_AFTER 后续正常对话')
+  await page.waitForTimeout(400)
+  const r21Panel = page.locator('.turn-error').last()
+  const r21PanelVisible = await r21Panel.isVisible()
+  const r21HasContinue = await r21Panel.locator('.turn-error-continue').count()
+  const r21Note = await r21Panel.locator('[data-recovery-note="unavailable"]').innerText()
+  const r21Details = await r21Panel.locator('.turn-error-details-toggle').isVisible()
+  const r21Copy = await r21Panel.locator('.turn-error-copy').isVisible()
+  await r21Panel.locator('.turn-error-details-toggle').click()
+  const r21DetailsOpen = await r21Panel.locator('.turn-error-detail').isVisible()
+  const r21GlobalContinueCount = await page.locator('.turn-error-continue').count()
+  await shot(page, 'r21-historical-error-no-continue.png')
+  check(
+    'R21-historical-error-no-continue-after-normal-dialogue',
+    r21First.status === 'failed' &&
+      r21Normal.status === 'done' &&
+      r21PanelVisible &&
+      r21HasContinue === 0 &&
+      r21Note.includes('只能继续最近一个中断的轮次') &&
+      r21Details &&
+      r21Copy &&
+      r21DetailsOpen &&
+      r21GlobalContinueCount === 0,
+    `first=${r21First.status} normal=${r21Normal.status} continue=${r21HasContinue}/${r21GlobalContinueCount} note=${JSON.stringify(r21Note)} details=${r21Details}/${r21DetailsOpen} copy=${r21Copy}`,
+  )
+
+  // R22：双击继续任务只发送一次；继续成功后旧中断立即失活。
+  const r22First = await sendAndWait(page, 'default', 'R22_CONTINUE_STATUS 首次中断')
+  await page.waitForTimeout(300)
+  const r22BeforeTurns = (await historyOf(page, 'default')).length
+  const r22ReqBefore = mock.requests.length
+  await page.locator('.turn-error-continue').last().dblclick()
+  const r22Continue = await waitForTurn(page, 'default', r22BeforeTurns)
+  await page.waitForTimeout(500)
+  const r22ReqDelta = mock.requests.length - r22ReqBefore
+  const r22OldPanel = page.locator('.turn-error').last()
+  const r22OldHasContinue = await r22OldPanel.locator('.turn-error-continue').count()
+  const r22OldNote = await r22OldPanel.locator('[data-recovery-note="unavailable"]').innerText()
+  await shot(page, 'r22-continued-old-error-inactive.png')
+  check(
+    'R22-double-click-single-send-and-old-error-inactive',
+    r22First.status === 'failed' &&
+      r22Continue.status === 'done' &&
+      r22Continue.text.includes('R22 继续完成') &&
+      r22ReqDelta === 1 &&
+      r22OldHasContinue === 0 &&
+      r22OldNote.includes('只能继续最近一个中断的轮次'),
+    `first=${r22First.status} continue=${r22Continue.status} reqDelta=${r22ReqDelta} oldContinue=${r22OldHasContinue} oldNote=${JSON.stringify(r22OldNote)}`,
   )
 } catch (error) {
   check('E2E-exception', false, error instanceof Error ? error.stack ?? error.message : String(error))

@@ -9,6 +9,10 @@ import {
 // Must run before any other module touches app paths or safeStorage.
 app.setName('Nioma')
 
+// 测试进程在 ready 前禁止 macOS 激活应用，避免反复启动时切走输入焦点。
+export const backgroundTest = !app.isPackaged && process.env.NIOMA_E2E_BACKGROUND === '1'
+if (backgroundTest && process.platform === 'darwin') app.setActivationPolicy('prohibited')
+
 // 自动化评测用 Playwright 启动时，Playwright 的 Electron loader 会注入
 // `--use-mock-keychain`（以及 `--password-store=basic`），使 Electron safeStorage 改用
 // 内存里的 mock 钥匙串，无法解开用系统钥匙串保护的真实凭据（表现为
@@ -36,7 +40,7 @@ app.setPath(
 // runtime half of the same identity fix. It is deferred to ready so it lands
 // on a dock that already exists, instead of racing browser-process boot.
 // Packaged builds get their icon from Info.plist.
-if (!app.isPackaged) {
+if (!app.isPackaged && !backgroundTest) {
   app.whenReady().then(() => {
     app.dock?.setIcon(join(__dirname, '../../build/icon.png'))
   })
