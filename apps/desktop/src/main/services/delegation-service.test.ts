@@ -160,7 +160,7 @@ describe('DelegationService', () => {
     expect(pendingTurns).toHaveLength(1)
     expect(pendingTurns[0]?.input).toContain('统计 src 下的文件数')
 
-    h.service.handleRunFinished({
+    const childStatus = h.service.handleRunFinished({
       runId: `run-${childId}`,
       sessionId: childId,
       status: 'done',
@@ -168,6 +168,7 @@ describe('DelegationService', () => {
     })
 
     const outcomes = await pending
+    expect(childStatus).toBe('done')
     expect(outcomes).toHaveLength(1)
     expect(outcomes[0]).toMatchObject({
       childSessionId: childId,

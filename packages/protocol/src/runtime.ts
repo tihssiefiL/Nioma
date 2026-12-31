@@ -545,6 +545,8 @@ export type RuntimeEvent =
   | {
       kind: 'event'
       type: 'run.finished'
+      /** 主进程交回父会话的子任务终态，供提示音与子任务显示保持一致。 */
+      childStatus?: 'done' | 'failed' | 'stopped'
       runId: string
       sessionId: string
       status: TurnStatus

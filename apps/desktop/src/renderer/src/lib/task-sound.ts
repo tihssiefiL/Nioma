@@ -1,3 +1,12 @@
+import type { RuntimeEvent } from '@nioma/protocol'
+
+type FinishedEvent = Extract<RuntimeEvent, { type: 'run.finished' }>
+
+export function finishedTaskCue(event: FinishedEvent, succeeded: boolean): TaskCue | undefined {
+  if (event.status === 'running') return undefined
+  return event.childStatus ?? (event.status === 'done' && !succeeded ? 'failed' : event.status)
+}
+
 export type TaskCue = 'done' | 'waiting' | 'failed' | 'stopped'
 
 // Higher partials fade faster than the fundamental for a softer tail.

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { resolveTaskTone, TASK_TONES } from './task-sound'
+import { finishedTaskCue, resolveTaskTone, TASK_TONES } from './task-sound'
 
 const defaults = { done: 'bright', waiting: 'ask', failed: 'fall', stopped: 'short' }
 
@@ -18,3 +18,11 @@ for (const cue of Object.keys(defaults) as Array<keyof typeof defaults>) {
     }
   })
 }
+
+it('uses the child settlement even when the raw response is empty', () => {
+  const event = { kind: 'event', type: 'run.finished', runId: 'r', sessionId: 's', status: 'done' } as const
+  expect(finishedTaskCue({ ...event, childStatus: 'done' }, false)).toBe('done')
+  expect(finishedTaskCue({ ...event, childStatus: 'failed' }, true)).toBe('failed')
+  expect(finishedTaskCue({ ...event, childStatus: 'stopped' }, false)).toBe('stopped')
+  expect(finishedTaskCue(event, false)).toBe('failed')
+})

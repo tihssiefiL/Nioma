@@ -61,7 +61,7 @@ import { startupUpdateTarget, useStartupUpdateCheck } from './lib/startup-update
 import { subscribeAgentEventBatches, subscribeAgentEvents } from './lib/agent-events'
 import { applyTheme, resolveTheme, systemPrefersDark, watchSystemTheme } from './lib/theme'
 import { ConfirmHost, NotificationHost, Tooltip } from './ui'
-import { playTaskCue, type TaskCue } from './lib/task-sound'
+import { finishedTaskCue, playTaskCue, type TaskCue } from './lib/task-sound'
 
 type PingState = 'checking' | 'ok' | 'failed'
 
@@ -366,9 +366,8 @@ export function App(): React.JSX.Element {
           status: event.status === 'running' ? 'done' : event.status,
           result: taskResult,
         })
-        if (event.status === 'done' || event.status === 'failed' || event.status === 'stopped') {
-          notifyTaskCue(event.status === 'done' && !taskResult.succeeded ? 'failed' : event.status)
-        }
+        const cue = finishedTaskCue(event, taskResult.succeeded)
+        if (cue) notifyTaskCue(cue)
         // Unread means "finished where the user cannot see it": another
         // session, an unfocused window, or the settings page covering the
         // conversation. A stopped turn is user-initiated, so it never raises

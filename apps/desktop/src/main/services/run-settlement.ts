@@ -532,7 +532,7 @@ export interface RunFinishedSettlementDeps {
   memoryTurnScopes: { expireRun(runId: string): void }
   delegation: {
     takeChildRunMeta(runId: string): ChildRunMetaLike | null
-    handleRunFinished(event: RunFinishedEvent): void
+    handleRunFinished(event: RunFinishedEvent): RunFinishedEvent['childStatus'] | void
     consumeBatch(runId: string): BatchMeta | null
   }
   buildBatchSummary: (input: {
@@ -1044,7 +1044,10 @@ export class RunFinishedSettlement {
       {
         id: SETTLEMENT_STEP_IDS.delegationChildResult,
         critical: true,
-        run: () => this.deps.delegation.handleRunFinished(event),
+        run: () => {
+          const childStatus = this.deps.delegation.handleRunFinished(event)
+          if (childStatus) event.childStatus = childStatus
+        },
       },
       {
         id: SETTLEMENT_STEP_IDS.schedulerSettle,
