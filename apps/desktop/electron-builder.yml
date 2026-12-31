@@ -49,6 +49,9 @@ win:
   # scripts/fetch-iroh-native.ts 预先下载到 node_modules，这里显式加入 Windows 包。
   # 只带当前目标架构的包：Windows runner 上 bun install 不会落下另一架构的包。
   files:
+    # 平台过滤器只有排除项时，builder 会隐式包含整个桌面目录（含旧安装包和临时日志）。
+    - package.json
+    - "out/{main,preload,renderer}/**/*"
     - from: node_modules/@number0/iroh-win32-${arch}-msvc
       to: node_modules/@number0/iroh-win32-${arch}-msvc
     # b3mc 预编译只保留 Windows 的（x64/arm64 两个，按目标架构再裁剪收益有限）。
@@ -68,6 +71,9 @@ mac:
     - dmg
   category: public.app-category.developer-tools
   files:
+    # 平台过滤器只有排除项时，builder 会隐式包含整个桌面目录（含旧安装包和临时日志）。
+    - package.json
+    - "out/{main,preload,renderer}/**/*"
     # b3mc 预编译只保留 macOS 的（arm64/x64 两个）。
     - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linux*"
     - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/win32*"
@@ -93,6 +99,9 @@ publish:
 
 linux:
   files:
+    # 平台过滤器只有排除项时，builder 会隐式包含整个桌面目录（含旧安装包和临时日志）。
+    - package.json
+    - "out/{main,preload,renderer}/**/*"
     # b3mc 预编译只保留 glibc Linux 的（linuxmusl 暂不在打包目标内）。
     - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/darwin*"
     - "!**/node_modules/better-sqlite3-multiple-ciphers/prebuilds/win32*"

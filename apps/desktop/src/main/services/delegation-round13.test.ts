@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync 
 import { open as fsOpen } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DelegationTask } from '@nioma/protocol'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
@@ -223,20 +223,18 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
     const file = join(h.projectRoot, 'src.ts')
     writeFileSync(file, 'v1\n')
     const task: DelegationTask = { task: '检查 src.ts', role: 'explore', readPaths: ['src.ts'] }
-    const run = async (runId: string) => {
-      const pending = h.service.delegateWith({
+    // 文件版本检查涉及异步 I/O，等运行时实际收到派发后再模拟完成。
+    const waitForStart = (count: number) =>
+      vi.waitFor(() => expect(h.runtime.starts).toHaveLength(count), { interval: 10, timeout: 5_000 })
+    const run = (runId: string) =>
+      h.service.delegateWith({
         sessionId: h.parentId,
         runId,
         items: [task],
         policy: { writeScope: 'readonly' },
       })
-      // 防止在 await settle 期间已拒绝的 promise 触发未处理拒绝告警
-      pending.catch(() => undefined)
-      await settle()
-      return pending
-    }
     const first = run('r1')
-    await settle()
+    await waitForStart(1)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v1')
     await first
     // 未变化：拒绝重复派发
@@ -244,8 +242,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
     // 文件变化：允许
     writeFileSync(file, 'v2\n')
     const third = run('r3')
-    await settle()
-    expect(h.runtime.starts).toHaveLength(2)
+    await waitForStart(2)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v2')
     await third
     // 删除：允许
@@ -256,8 +253,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(3)
+    await waitForStart(3)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'missing')
     await expect(fourth).resolves.toHaveLength(1)
     // 重新创建：仍允许
@@ -268,8 +264,7 @@ describe('R13-1 跨批次只读复用与文件版本授权', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await settle()
-    expect(h.runtime.starts).toHaveLength(4)
+    await waitForStart(4)
     finish(h, h.runtime.starts.at(-1)!.sessionId, 'done', 'v2')
     await expect(fifth).resolves.toHaveLength(1)
   })

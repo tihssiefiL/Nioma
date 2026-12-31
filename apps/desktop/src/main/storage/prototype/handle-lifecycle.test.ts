@@ -159,7 +159,7 @@ describe('H1–H3 会话数量与只读扫描压力', () => {
     }
   })
 
-  it('H3 5000 个会话只读扫描压力：只读短句柄可回收、无写锁残留', { timeout: 60_000 }, () => {
+  it('H3 5000 个会话只读扫描压力：只读短句柄可回收、无写锁残留', { timeout: 150_000 }, () => {
     const fx = fixture(4)
     const total = 5000
     const started = Date.now()

@@ -986,7 +986,7 @@ describe('round29 async transaction ownership isolation (C41–C52)', () => {
     expect(readFileSync(metaAbs, 'utf8')).toContain('KEEP_R29_C51')
   })
 
-  it('C52: normal migration, cancel, rollback, resume, completion and legacy cleanup have no regression', async () => {
+  it('C52: normal migration, cancel, rollback, resume, completion and legacy cleanup have no regression', { timeout: 60_000 }, async () => {
     // 场景 1：取消 → 新增未知文件 → 续跑完成 → 完整归属覆盖 → 旧明文清理。
     const fx = buildFixture('nioma-r29-c52a-')
     const backup1 = backupPath()

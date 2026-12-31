@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -371,7 +372,7 @@ describe('G10–G13 第二存在性证据、损坏、不一致与恢复', () => 
 })
 
 describe('G14–G15 多进程首次创建与初始化失败重试', () => {
-  it('G14 多进程同时首次创建会话：不损坏、不误判，重试后两边记录都在', async () => {
+  it('G14 多进程同时首次创建会话：不损坏、不误判，重试后两边记录都在', { timeout: 45_000 }, async () => {
     const fx = fixture()
     mkdirSync(fx.dir, { recursive: true })
     const readyA = join(fx.dir, 'ready-a')
@@ -386,8 +387,13 @@ describe('G14–G15 多进程首次创建与初始化失败重试', () => {
       record: { type: 'message/user', text: record },
       barrier: { readyFile, startFile: start },
     })
+    // 共享协议使用无扩展名的导入。只打包一次，两个进程仍由原运行时独立执行。
+    const entry = join(tempDir(), 'marker-child.cjs')
+    execFileSync(process.env.NIOMA_BUN_BINARY || 'bun', [
+      'build', fixturePath('marker-child.ts'), '--target=node', '--format=cjs', '--outfile', entry,
+    ], { timeout: 10_000 })
     const collect = (fixtureArgs: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      const { child } = spawnFixture(fixturePath('marker-child.ts'), [fixtureArgs])
+      const { child } = spawnFixture(entry, [fixtureArgs])
       return new Promise((resolve, reject) => {
         let stdout = ''
         let stderr = ''
@@ -398,24 +404,32 @@ describe('G14–G15 多进程首次创建与初始化失败重试', () => {
           stderr += String(chunk)
         })
         child.on('error', reject)
-        child.on('exit', (code) => {
+        child.on('close', (code) => {
           try {
             resolve(JSON.parse(stdout) as Record<string, unknown>)
           } catch {
-            reject(new Error(`子进程输出不可解析 code=${String(code)} stderr=${stderr.slice(0, 500)}`))
+            reject(new Error(`子进程输出不可解析 code=${String(code)} stderr=${stderr.slice(-1000)}`))
           }
         })
       })
     }
-    const childA = collect(args('G14_A', readyA))
-    const childB = collect(args('G14_B', readyB))
-    // 等待两个子进程都到达屏障再同时放行。
+    let exitedEarly = false
+    const startChild = (record: string, ready: string) =>
+      collect(args(record, ready)).finally(() => { exitedEarly = true })
+    const children = Promise.allSettled([startChild('G14_A', readyA), startChild('G14_B', readyB)])
+    // 启动失败时立即解除屏障，等两个子进程都关闭后再清理测试目录。
     const deadline = Date.now() + 20_000
-    while ((!existsSync(readyA) || !existsSync(readyB)) && Date.now() < deadline) {
+    while (!exitedEarly && (!existsSync(readyA) || !existsSync(readyB)) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
+    const bothReady = !exitedEarly && existsSync(readyA) && existsSync(readyB)
     writeFileSync(start, 'go')
-    const [outA, outB] = await Promise.all([childA, childB])
+    const [a, b] = await children
+    if (a.status === 'rejected') throw a.reason
+    if (b.status === 'rejected') throw b.reason
+    expect(bothReady, '两个子进程必须同时到达屏障').toBe(true)
+    const outA = a.value
+    const outB = b.value
     const failures = [outA, outB].filter((out) => out.ok !== true)
     // 失败只能是明确的可重试竞争（日志写锁 LOCKED 或密钥注册表忙 KEY_UNAVAILABLE），
     // 不允许出现数据损坏或静默成功。
