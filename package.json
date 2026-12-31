@@ -89,7 +89,7 @@
     "@playwright/test": "1.65.2",
     "playwright": "1.65.2",
     "typescript": "^5.9.0",
-    "vite": "^8.4.1",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "dependencies": {

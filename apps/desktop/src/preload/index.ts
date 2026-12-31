@@ -30,6 +30,7 @@ import {
   SEARCH_INDEX_IPC,
   DISK_IPC,
   UPDATE_IPC,
+  PI_SDK_IPC,
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
   WORKER_IPC,
@@ -653,6 +654,7 @@ const api = {
     ): Promise<import('@nioma/protocol').ServiceStopResult> =>
       ipcRenderer.invoke(SERVICES_IPC.STOP, input),
   },
+  piSdk: (request: import('@nioma/protocol').PiRequest): Promise<import('@nioma/protocol').PiStatus> => ipcRenderer.invoke(PI_SDK_IPC, request),
   update: {
     check: (): Promise<UpdateCheckResult> => ipcRenderer.invoke(UPDATE_IPC.CHECK),
     open: (url: string): Promise<boolean> => ipcRenderer.invoke(UPDATE_IPC.OPEN, url),

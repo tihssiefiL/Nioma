@@ -8,6 +8,7 @@ directories:
 
 files:
   - out/**/*
+  - "!out/pi-npm/**"
   - package.json
   - "!**/*.map"
   - "!**/*.d.ts"
@@ -25,6 +26,7 @@ extraResources:
     to: plugins
 
 npmRebuild: false
+afterPack: ./bundle-pi-installer.cjs
 
 # node-pty 是原生模块：prebuilds 里的 .node、spawn-helper 与 Windows 的
 # conpty.dll / OpenConsole.exe 必须解包到 app.asar.unpacked，

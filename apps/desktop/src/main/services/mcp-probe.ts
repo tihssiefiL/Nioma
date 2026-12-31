@@ -1,3 +1,4 @@
+import { loadPiMcp } from './pi-loader'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import type { McpProbeResult, McpServerConfig, McpToolInfo } from '@nioma/protocol'
@@ -12,7 +13,7 @@ type PiMcpModule = typeof import('@earendil-works/pi-mcp')
  */
 let mcpModule: Promise<PiMcpModule> | undefined
 function loadMcp(): Promise<PiMcpModule> {
-  mcpModule ??= import('@earendil-works/pi-mcp')
+  mcpModule ??= loadPiMcp()
   return mcpModule
 }
 

@@ -477,6 +477,7 @@ declare global {
         /** 停止一个服务：主进程重新校验归属后结束对应进程（组）。 */
         stop(input: ServiceStopInput): Promise<ServiceStopResult>
       }
+      piSdk(request: import('@nioma/protocol').PiRequest): Promise<import('@nioma/protocol').PiStatus>
       update: {
         check(): Promise<UpdateCheckResult>
         open(url: string): Promise<boolean>

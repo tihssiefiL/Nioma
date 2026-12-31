@@ -1,4 +1,5 @@
 import { startHangLog, tracePhase } from '../main/services/hang-log'
+import { loadPi } from '../main/services/pi-loader'
 import { generalScriptTools } from '../main/services/general-script'
 import {
   createEvalTracedStreamFunction,
@@ -1022,7 +1023,7 @@ async function runAgent(
   let activeSteps: Map<string, ToolStep> | null = null
 
   try {
-    const pi = await import('@earendil-works/pi-coding-agent')
+    const pi = await loadPi()
     const { createAgentSession } = pi
     const { createGrantedReadTool, createGrantedGrepTool, createGrantedFindTool } = await import(
       '../main/services/granted-tools'
@@ -2791,7 +2792,7 @@ async function readContext(payload: {
   channel: AgentChannel
   cwd?: string
 }): Promise<{ context?: Usage['context'] }> {
-  const pi = await import('@earendil-works/pi-coding-agent')
+  const pi = await loadPi()
   const { createAgentSession } = pi
   const cwd = payload.cwd ?? '.'
   // 加密实验模式下从加密记录恢复到内存会话（只读，不写回）；明文模式沿用文件。
@@ -2848,7 +2849,7 @@ async function compactSession(payload: {
   manualTimeline?.compactionStart('manual', Date.now())
 
   try {
-    const pi = await import('@earendil-works/pi-coding-agent')
+    const pi = await loadPi()
     const { createAgentSession } = pi
     const cwd = payload.cwd ?? '.'
     if (crashFixtureHookEnabled() && existsSync(join(cwd, '.nioma-r17-compact-pause-armed'))) {
@@ -3032,7 +3033,7 @@ async function forkSessionTranscript(payload: {
   beforeIndex?: number
   cwd?: string
 }): Promise<{ file?: string; transcript?: 'encrypted' }> {
-  const pi = await import('@earendil-works/pi-coding-agent')
+  const pi = await loadPi()
   // 明文模式：Pi 文件模式 createBranchedSession 写新文件；隔离加密模式：内存
   // 模式分叉后由 Nioma 写入目标会话的加密记录（不产生明文 JSONL）。
   return forkPiTranscript({

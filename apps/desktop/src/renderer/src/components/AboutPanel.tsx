@@ -1,3 +1,4 @@
+import { PiSdkPanel } from './PiSdkPanel'
 import { useEffect, useRef, useState } from 'react'
 import { useAtom, useAtomValue } from 'jotai'
 import { RELEASES_URL, type UpdateCheckResult, type UpdateDownloadPush } from '@nioma/protocol'
@@ -240,6 +241,7 @@ export function AboutPanel(): React.JSX.Element {
       ) : null}
       <Changelog version={report?.version ?? update?.currentVersion} />
 
+      <PiSdkPanel />
       <h3>项目</h3>
       <div className="settings-actions">
         <button type="button" className="ghost" onClick={() => void open(RELEASES_URL.repo)}>

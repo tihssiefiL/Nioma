@@ -1,3 +1,4 @@
+import { loadAi } from './pi-loader'
 /**
  * 上下文压缩安全保护（第八轮）。
  *
@@ -419,7 +420,7 @@ function errorMessageFor(model: Model<Api>, errorMessage: string): AssistantMess
 
 async function newEventStream(): Promise<AssistantMessageEventStream> {
   // 动态导入避免把 ESM-only 的 pi-ai 静态 require 进 CJS 运行时产物。
-  const { createAssistantMessageEventStream } = await import('@earendil-works/pi-ai')
+  const { createAssistantMessageEventStream } = await loadAi()
   return createAssistantMessageEventStream()
 }
 

@@ -207,7 +207,7 @@ Nioma 只做一条主链路：
 | 桌面壳 | Electron 45（内置 Node 24.23 / Chromium 156） |
 | 构建 | Vite 8 + electron-vite |
 | UI | React 19 + Jotai 3 + Radix + Tailwind 4 |
-| Agent 运行时 | Pi SDK 1.10（MIT），跑在独立 utilityProcess |
+| Agent 运行时 | Pi SDK 1.12.0（MIT），跑在独立 utilityProcess |
 | 持久化 | JSON / JSONL 事件日志，无数据库 |
 | 语言 | TypeScript 5.9（strict） |
 
@@ -233,6 +233,9 @@ bun run cold-start # 打包产物冷启动 + 真实模型单轮（需先 dist:ma
 ```
 
 ### 更新
+
+「设置 → 关于 → Pi SDK」可从 npm 官方源独立安装新版，无需另装 Node 或 npm。自动更新默认关闭，可选择仅提醒、同一主版本自动更新或跟随最新稳定版。安装后重启 Nioma 生效。可切回已安装版本或恢复内置版本，手动切换会关闭自动更新。加载检查失败时自动回退。启动后会自动清理版本号低于或等于内置版本的独立副本。点击「清理旧版本」可删除比当前版本更早的独立 SDK，待启用和回滚版本会保留。
+
 
 在「设置 → 关于」可以离线查看当前及历史版本的更新日志。发现新版时，同页还会显示 GitHub Release 提供的新版说明。
 

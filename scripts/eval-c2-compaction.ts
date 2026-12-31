@@ -2983,7 +2983,7 @@ async function main(): Promise<void> {
   const report = {
     version: 2,
     round: 8,
-    sdk: 'pi-coding-agent@1.10.0',
+    sdk: 'pi-coding-agent@1.12.0',
     mode: 'offline-real-compaction-mechanism',
     meta: {
       git: gitHead(),

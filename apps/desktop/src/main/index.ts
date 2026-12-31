@@ -1,5 +1,7 @@
 import './bootstrap'
 import { startHangLog, tracePhase } from './services/hang-log'
+import { PiManager } from './services/pi-manager'
+import { registerPiSdk } from './ipc/pi-sdk'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
@@ -479,6 +481,8 @@ app.whenReady().then(async () => {
   // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
   // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
   if (!gotSingleInstanceLock) return
+  const piManager = new PiManager()
+  await piManager.boot()
   // Electron 45 safeStorage：在主进程启动阶段异步初始化并缓存可用性/后端，
   // 后续同步探测只读取缓存，绝不再调用已弃用的同步 safeStorage API。
   await initializeElectronSafeStorage()
@@ -2617,6 +2621,7 @@ app.whenReady().then(async () => {
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
   registerUpdateIpc()
+  registerPiSdk(piManager)
   registerDiagnosticsIpc(async () => {
     const state = await runtime.getState().catch(() => ({ status: 'unknown' }))
     const resources = await runtime.getResources().catch(() => undefined)
@@ -2746,6 +2751,7 @@ app.whenReady().then(async () => {
 
   mainWindow = createWindow()
   mainWindowInitialized = true
+  void piManager.ready()
   if (pendingWindowWake) {
     pendingWindowWake = false
     summonWindow()
