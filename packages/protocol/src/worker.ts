@@ -64,6 +64,26 @@ export const WORKER_TASK_TITLE_LIMIT = 120
 export const WORKER_TASK_DESCRIPTION_LIMIT = 8000
 export const WORKER_TASK_CRITERIA_LIMIT = 20
 export const WORKER_MESSAGE_LIMIT = 4000
+/** 外部控制端自报来源名/缩写的显示上限（标签用，超长截断）。 */
+export const WORKER_SOURCE_LABEL_LIMIT = 12
+
+/**
+ * 归一外部控制端自报的名字或缩写：只用于会话/轮次来源标注。
+ *
+ * 去控制字符与零宽字符、折叠空白并截断到上限；空或非法输入返回 undefined，
+ * 由调用方统一回退「外部」。缺省「外部」是兜底，不是可上报的取值。
+ */
+export function sanitizeWorkerSourceLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  const shortened = Array.from(cleaned).slice(0, WORKER_SOURCE_LABEL_LIMIT).join('').trim()
+  return shortened || undefined
+}
 
 export const WORKER_APPROVAL_POLICIES = ['manual', 'restricted_auto', 'full_auto'] as const
 export type WorkerApprovalPolicy = (typeof WORKER_APPROVAL_POLICIES)[number]
@@ -256,6 +276,8 @@ export interface WorkerClient {
   projectIds?: string[]
   /** 是否允许接管普通用户会话；默认 false，仅显式授权才可。 */
   allowOrdinarySessions?: boolean
+  /** 客户端在 MCP initialize 里自报的名字（clientInfo.name）；仅用于来源标注。 */
+  reportedName?: string
 }
 
 /** 接入日志仅保留本次监听期间的元数据。认证失败的请求不能归属到具体客户端。 */
@@ -388,6 +410,8 @@ export interface WorkerTask {
   resumeRequestedAt?: number
   /** 任务创建来源：普通任务或会话续聊。 */
   origin?: 'task' | 'session'
+  /** 外部控制端自报的名字或缩写（已清洗）；缺省由界面回退「外部」。 */
+  sourceLabel?: string
   /** 失败 / 中断 / 取消的可读原因。 */
   error?: string
   messages: WorkerMessage[]
@@ -701,7 +725,7 @@ export function buildWorkerSkillTemplate(context: WorkerSkillContext): string {
     '',
     '- `list_projects`：获取允许接管的项目（含 id / name / root）。',
     '- `list_workers` / `get_worker_capabilities`：查看默认模型、并发上限、审批策略、队列长度与本 Token 的能力边界。',
-    '- `create_task`：下发任务（`projectId`、`title`、`description`，可选 `acceptanceCriteria` / `channelId` / `modelId` / `priority` / `mode` / `timeoutSeconds` / `waitSeconds`）。',
+    '- `create_task`：下发任务（`projectId`、`title`、`description`，可选 `acceptanceCriteria` / `channelId` / `modelId` / `priority` / `mode` / `timeoutSeconds` / `waitSeconds` / `sourceLabel`）。`sourceLabel` 传你自己的名字或缩写（≤12 字，如 codex / claude / cursor），用于在 Nioma 桌面端标识任务来源。',
     '- `list_tasks` / `get_task` / `get_task_result` / `get_changes`',
     '- `wait_task` / `watch_task` / `get_task_events` / `get_task_logs`：按 cursor 增量获取实时事件、工具调用、命令输出与文件变更。',
     '- `send_message` / `continue_session`：对已有外部任务或会话追加要求，传 taskId/sessionId 和 content。丢失 ID 时先用 list_tasks / list_sessions 核对。',

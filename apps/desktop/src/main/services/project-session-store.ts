@@ -18,7 +18,7 @@ import {
   validateBindableWorkspaceRoot,
   workspaceRootOf,
 } from './workspace-authorization'
-import { describeError, normalizeMcpSessionChoice } from '@nioma/protocol'
+import { describeError, normalizeMcpSessionChoice, sanitizeWorkerSourceLabel } from '@nioma/protocol'
 import type {
   ChildWriteScope,
   McpSessionChoice,
@@ -90,6 +90,8 @@ export interface SessionRecord {
   expertId?: string
   /** 外部接管任务创建的会话：对应任务 id。 */
   workerTaskId?: string
+  /** 外部控制端自报的来源名/缩写；缺省回退「外部」。 */
+  workerLabel?: string
   /** 加密会话日志是否已成功落盘过首条事件（仅用于存在性证据，不参与排序）。 */
   logInitialized?: boolean
 }
@@ -452,6 +454,8 @@ export class ProjectSessionStore {
     childWriteScope?: ChildWriteScope
     /** 外部接管任务创建的会话。 */
     workerTaskId?: string
+    /** 创建该会话的外部控制端显示名/缩写；缺省回退「外部」。 */
+    workerLabel?: string
   }): SessionRecord {
     this.assertWritable()
     const project = this.getProject(input.projectId)
@@ -461,6 +465,7 @@ export class ProjectSessionStore {
     const now = Date.now()
     const mode = input.mode ?? 'agent'
     const scope = resolveCreateScope(mode, input.scope, input.projectId)
+    const workerLabel = sanitizeWorkerSourceLabel(input.workerLabel)
     const record: SessionRecord = {
       id: input.id ?? randomUUID(),
       projectId: input.projectId,
@@ -490,6 +495,7 @@ export class ProjectSessionStore {
       ...(input.flow ? { flow: input.flow } : {}),
       ...(input.childWriteScope ? { childWriteScope: input.childWriteScope } : {}),
       ...(input.workerTaskId ? { workerTaskId: input.workerTaskId } : {}),
+      ...(workerLabel ? { workerLabel } : {}),
     }
 
     this.data = {
@@ -592,6 +598,7 @@ export class ProjectSessionStore {
         | 'expertId'
         | 'tools'
         | 'mode'
+        | 'workerLabel'
       >
     >,
   ): SessionRecord {
@@ -1062,6 +1069,10 @@ export class ProjectSessionStore {
           workerTaskId:
             typeof session.workerTaskId === 'string' && session.workerTaskId
               ? session.workerTaskId
+              : undefined,
+          workerLabel:
+            typeof session.workerLabel === 'string' && session.workerLabel
+              ? sanitizeWorkerSourceLabel(session.workerLabel)
               : undefined,
           ...(session.logInitialized === true ? { logInitialized: true } : {}),
         }

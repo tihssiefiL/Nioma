@@ -29,7 +29,10 @@ export interface LiveRunSnapshot {
  */
 export function buildRunSnapshot(
   sessionId: string,
-  start: Pick<TurnRecord, 'id' | 'input' | 'attachments' | 'pickedElements' | 'quotes' | 'modelId' | 'source'>,
+  start: Pick<
+    TurnRecord,
+    'id' | 'input' | 'attachments' | 'pickedElements' | 'quotes' | 'modelId' | 'source' | 'sourceLabel'
+  >,
   snapshot?: LiveRunSnapshot,
 ): Extract<RuntimeEvent, { type: 'run.snapshot' }> {
   const live = snapshot?.runId === start.id && snapshot.sessionId === sessionId ? snapshot : undefined
@@ -40,6 +43,7 @@ export function buildRunSnapshot(
     sessionId,
     input: start.input,
     ...(start.source === 'worker' ? { source: 'worker' as const } : {}),
+    ...(start.sourceLabel ? { sourceLabel: start.sourceLabel } : {}),
     attachments: start.attachments ?? [],
     ...(start.pickedElements ? { pickedElements: start.pickedElements } : {}),
     ...(start.quotes ? { quotes: start.quotes } : {}),

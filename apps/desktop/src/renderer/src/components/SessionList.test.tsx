@@ -168,6 +168,45 @@ describe('SessionList · 标签与范围（A3）', () => {
     expect(screen.getByText('项目任务')).toBeTruthy()
     expect(screen.getByText('项目 · Demo')).toBeTruthy()
   })
+
+  it('worker 会话标签显示外部控制端自报名，未自报回退「外部」', async () => {
+    const labeled = session({
+      id: 'w1',
+      projectId: 'p1',
+      scope: 'project',
+      title: 'codex 任务',
+      workerTaskId: 'wt-1',
+      workerLabel: 'codex',
+    })
+    const plain = session({
+      id: 'w2',
+      projectId: 'p1',
+      scope: 'project',
+      title: '无标签任务',
+      workerTaskId: 'wt-2',
+      updatedAt: NOW - 10,
+    })
+    const demo: ProjectInfo = {
+      id: 'p1',
+      name: 'Demo',
+      root: '/tmp/demo',
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    installBridge([labeled, plain])
+    const store = getDefaultStore()
+    act(() => {
+      store.set(projectsAtom, [demo])
+      store.set(activeProjectIdAtom, 'p1')
+      store.set(sessionsAtom, [labeled, plain])
+      store.set(modeAtom, 'agent')
+    })
+    render(<SessionList />)
+
+    expect(await screen.findByText('codex 任务')).toBeTruthy()
+    expect(screen.getByText('codex')).toBeTruthy()
+    expect(screen.getByText('外部')).toBeTruthy()
+  })
 })
 
 describe('SessionList · 父子层级（树线与分组）', () => {

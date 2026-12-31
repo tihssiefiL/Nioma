@@ -65,6 +65,8 @@ export interface TurnRecord {
    * 任务（MCP 下发）自动发起，`schedule` 表示定时任务触发，界面据此与用户消息区分。
    */
   source?: 'worker' | 'schedule'
+  /** `source: 'worker'` 时外部控制端自报的名字或缩写；缺省回退「外部」。 */
+  sourceLabel?: string
   /**
    * 本轮由 `#专家` 触发的顾问建议。
    *

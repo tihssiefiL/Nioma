@@ -38,6 +38,8 @@ export interface ChatMessage {
   advisor?: { expertName: string; advice: string }
   /** 用户消息的来源标记：缺省为用户本人；worker 表示由外部接管任务下发。 */
   source?: 'worker'
+  /** 外部控制端自报的名字或缩写；缺省回退「外部」。 */
+  sourceLabel?: string
   /** Explicit attachments sent with this user turn; restored with history. */
   attachments?: AttachmentInfo[]
   /**

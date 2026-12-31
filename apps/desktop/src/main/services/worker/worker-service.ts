@@ -6,6 +6,7 @@ import {
   isWorkerClientKind,
   resolveTaskResult,
   providerRequiresKey,
+  sanitizeWorkerSourceLabel,
   validateWorkerTaskInput,
   workerClientCapabilities,
   workerClientHasCapability,
@@ -280,6 +281,23 @@ export class WorkerService {
     return this.deps.configStore.getClient(matchedId)
   }
 
+  /** 记录客户端在 MCP initialize 里自报的名字；仅作会话/轮次来源标注。 */
+  noteClientSelfName(clientId: string, name: unknown): WorkerClient | undefined {
+    return this.deps.configStore.noteClientReportedName(clientId, name)
+  }
+
+  /**
+   * 外部控制端的显示名：显式自报（工具参数）> initialize 自报名 > 用户配置的客户端名。
+   * 都不存在时返回 undefined，界面回退「外部」。
+   */
+  sourceLabelForClient(client: Pick<WorkerClient, 'name' | 'reportedName'>, explicit?: unknown): string | undefined {
+    return (
+      sanitizeWorkerSourceLabel(explicit) ??
+      sanitizeWorkerSourceLabel(client.reportedName) ??
+      sanitizeWorkerSourceLabel(client.name)
+    )
+  }
+
   /* ------------------------------- 任务 API ------------------------------ */
 
   /** list_projects：只暴露已授权且仍存在的项目。 */
@@ -335,7 +353,7 @@ export class WorkerService {
   }
 
   /** MCP create_task：必须先启用服务且项目已授权。 */
-  createTask(input: unknown): WorkerTask {
+  createTask(input: unknown, sourceLabel?: unknown): WorkerTask {
     const config = this.getConfig()
     if (!config.enabled) throw new Error(describeError('WORKER_DISABLED'))
     const error = validateWorkerTaskInput(input)
@@ -343,11 +361,14 @@ export class WorkerService {
     const raw = input as WorkerTaskInput
     this.assertProjectAllowed(raw.projectId, config)
     this.assertModelSelection(raw.channelId, raw.modelId)
-    const task = this.deps.tasks.create(raw, this.now())
+    const task = this.deps.tasks.create(raw, this.now(), {
+      ...(typeof sourceLabel === 'string' ? { sourceLabel } : {}),
+    })
     this.recordEvent(task, 'task.created', {
       title: task.input.title,
       projectId: task.projectId,
       mode: task.input.mode ?? 'write',
+      ...(task.sourceLabel ? { sourceLabel: task.sourceLabel } : {}),
     })
     this.emitChanged()
     void this.pump()
@@ -1416,7 +1437,10 @@ export class WorkerService {
   }
 
   /** 在原会话继续对话：worker 会话直接追加；普通会话必须显式授权。 */
-  continueSession(client: WorkerClient, input: { sessionId: string; content: string; wait?: boolean }): WorkerTask {
+  continueSession(
+    client: WorkerClient,
+    input: { sessionId: string; content: string; wait?: boolean; sourceLabel?: string },
+  ): WorkerTask {
     const { session, task: existing } = this.assertSessionReadable(client, input.sessionId)
     if (!client.allowOrdinarySessions && !session.workerTaskId && !existing) {
       throw new Error(describeError('WORKER_FORBIDDEN', '普通用户会话需显式授权后才能接管'))
@@ -1428,6 +1452,7 @@ export class WorkerService {
     if (!config.enabled) throw new Error(describeError('WORKER_DISABLED'))
     const content = typeof input.content === 'string' ? input.content.trim() : ''
     if (!content) throw new Error('WORKER_INVALID_INPUT: content 不能为空')
+    const sourceLabel = this.sourceLabelForClient(client, input.sourceLabel)
     const task = this.deps.tasks.create(
       {
         projectId: session.projectId,
@@ -1435,13 +1460,18 @@ export class WorkerService {
         description: content,
       },
       this.now(),
-      { sessionId: session.id, origin: 'session' },
+      {
+        sessionId: session.id,
+        origin: 'session',
+        ...(sourceLabel ? { sourceLabel } : {}),
+      },
     )
     this.recordEvent(task, 'task.created', {
       title: task.input.title,
       projectId: task.projectId,
       origin: 'session',
       sessionId: session.id,
+      ...(task.sourceLabel ? { sourceLabel: task.sourceLabel } : {}),
     })
     this.emitChanged()
     void this.pump()

@@ -12660,6 +12660,9 @@ body.is-resizing .workspace {
 .worker-session-tag {
   display: inline-flex;
   align-items: center;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--bg-hover);

@@ -1333,6 +1333,24 @@ describe('worker-sourced turns in history', () => {
     expect(state.messages[0]).toMatchObject({ role: 'user', turnId: 't-w', source: 'worker' })
     expect(state.messages[2]?.source).toBeUndefined()
   })
+
+  it('keeps the controller self-reported sourceLabel from history and live events', () => {
+    const history = applyHistory(createSessionChat(), [
+      { ...turn('t-w'), source: 'worker' as const, sourceLabel: 'codex' },
+    ])
+    expect(history.messages[0]).toMatchObject({ source: 'worker', sourceLabel: 'codex' })
+
+    const event = started('second')
+    if (event.type !== 'run.started') throw new Error('expected start')
+    const live = applyEvent(history, {
+      ...event,
+      source: 'worker' as const,
+      sourceLabel: 'claude',
+      visibleInput: '继续下一步',
+    })
+    const message = live.messages.find((item) => item.turnId === 'second' && item.role === 'user')
+    expect(message).toMatchObject({ source: 'worker', sourceLabel: 'claude' })
+  })
 })
 
 it('echoes each scheduled prompt once in an already loaded conversation', () => {

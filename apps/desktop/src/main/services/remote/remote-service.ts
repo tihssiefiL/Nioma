@@ -18,6 +18,7 @@ import {
   normalizeWorkerTaskInput,
   remoteSigningPayload,
   sanitizeRemoteConfig,
+  sanitizeWorkerSourceLabel,
   stableStringify,
   validateWorkerTaskInput,
   type ApprovalPayload,
@@ -122,7 +123,7 @@ export interface RemoteWorkerPort {
   getTask(taskId: string): WorkerTask
   /** 按运行 id 找外部任务（审批项只带 runId，不带 taskId）。 */
   findTaskByRunId(runId: string): WorkerTask | undefined
-  createTask(input: unknown): WorkerTask
+  createTask(input: unknown, sourceLabel?: string): WorkerTask
   cancelTask(taskId: string): WorkerTask
   /** 向任务追加消息（同一会话继续 / 返工）。 */
   sendMessage(taskId: string, content: unknown): WorkerTask
@@ -1649,7 +1650,12 @@ export class RemoteService {
       throw new RemoteError('REMOTE_INVALID_INPUT', '请求有效期过长')
     }
     // 写任务复用 Worker 的 restricted_auto 审批：普通命令自动放行，高危/越界写入进入待审批。
-    const task = this.deps.worker.createTask({ ...normalized, mode: normalized.mode ?? mode })
+    // 来源标注：手机端自报缩写优先，未自报时回退配对设备名，仍为空由界面显示「外部」。
+    const sourceLabel = sanitizeWorkerSourceLabel(params.sourceLabel) ?? sanitizeWorkerSourceLabel(device.name)
+    const task = this.deps.worker.createTask(
+      { ...normalized, mode: normalized.mode ?? mode },
+      sourceLabel,
+    )
     this.deps.requests.record({
       requestId: params.requestId,
       deviceId: device.id,

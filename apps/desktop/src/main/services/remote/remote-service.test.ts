@@ -80,7 +80,7 @@ class FakeWorker implements RemoteWorkerPort {
     return this.tasks.find((task) => task.runId === runId)
   }
 
-  createTask(raw: unknown) {
+  createTask(raw: unknown, sourceLabel?: string) {
     const input = normalizeWorkerTaskInput(raw as WorkerTaskInput)
     if (!this.projects.some((project) => project.id === input.projectId)) {
       throw new Error(describeError('WORKER_PROJECT_NOT_ALLOWED'))
@@ -95,6 +95,7 @@ class FakeWorker implements RemoteWorkerPort {
       attempt: 1,
       createdAt: now,
       messages: [],
+      ...(sourceLabel ? { sourceLabel } : {}),
     }
     this.tasks.push(task)
     return task
@@ -951,6 +952,32 @@ describe('remote rpc authorization and sharing', () => {
     })
   })
 
+  it('prefers the phone-reported sourceLabel over the paired device name', () => {
+    const { service, worker } = makeService()
+    const { deviceId, key } = pairDevice(service, '杨洋的 iPhone 15')
+    service.saveConfig({ enabled: true, port: 17891 })
+    const expiresAt = Date.now() + 60_000
+    const submitted = rpc(
+      service,
+      key,
+      deviceId,
+      'tasks/submit',
+      {
+        requestId: 'label-1',
+        projectId: 'p1',
+        title: '检查',
+        description: '检查项目',
+        expiresAt,
+        sourceLabel: '手机 App',
+      },
+      { requestId: 'label-1' },
+    )
+    expect(submitted.ok).toBe(true)
+    const task = submitted.ok ? (submitted.result as WorkerTask) : undefined
+    expect(task?.sourceLabel).toBe('手机 App')
+    expect(worker.createCalls).toBe(1)
+  })
+
   it('submits readonly tasks idempotently and rejects same-id different-content', () => {
     const { service, worker } = makeService()
     const { deviceId, key } = pairDevice(service, '手机')
@@ -968,6 +995,8 @@ describe('remote rpc authorization and sharing', () => {
     expect(first.ok).toBe(true)
     const task = first.ok ? (first.result as WorkerTask) : undefined
     expect(task?.input.mode).toBe('readonly')
+    // 未自报 sourceLabel 时回退配对设备名（手机端仍能看出是哪台设备下发的）。
+    expect(task?.sourceLabel).toBe('手机')
     expect(worker.createCalls).toBe(1)
 
     // 同一设备重试相同请求：返回原 taskId，不再创建

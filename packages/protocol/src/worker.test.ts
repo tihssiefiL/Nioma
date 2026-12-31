@@ -7,8 +7,10 @@ import {
   DEFAULT_WORKER_CONFIG,
   normalizeWorkerTaskInput,
   sanitizeWorkerConfig,
+  sanitizeWorkerSourceLabel,
   validateWorkerConfig,
   validateWorkerTaskInput,
+  WORKER_SOURCE_LABEL_LIMIT,
   type WorkerMessage,
 } from './worker'
 
@@ -131,5 +133,32 @@ describe('worker skill templates', () => {
   it('explains how to authorize when no project is available', () => {
     const skill = buildWorkerSkillTemplate({ address: context.address, projects: [] })
     expect(skill).toContain('设置 → 外部接管')
+  })
+})
+
+describe('worker source label', () => {
+  it('keeps short names and abbreviations as-is', () => {
+    expect(sanitizeWorkerSourceLabel('codex')).toBe('codex')
+    expect(sanitizeWorkerSourceLabel('  Claude Code  ')).toBe('Claude Code')
+    expect(sanitizeWorkerSourceLabel('手机')).toBe('手机')
+  })
+
+  it('strips control characters, folds whitespace and clamps overlong labels', () => {
+    expect(sanitizeWorkerSourceLabel('a\u0000b\n\tc')).toBe('a b c')
+    expect(sanitizeWorkerSourceLabel('x'.repeat(WORKER_SOURCE_LABEL_LIMIT + 8))).toBe(
+      'x'.repeat(WORKER_SOURCE_LABEL_LIMIT),
+    )
+  })
+
+  it('returns undefined for empty or non-string input so the UI falls back to 外部', () => {
+    expect(sanitizeWorkerSourceLabel(undefined)).toBeUndefined()
+    expect(sanitizeWorkerSourceLabel('')).toBeUndefined()
+    expect(sanitizeWorkerSourceLabel('   \n ')).toBeUndefined()
+    expect(sanitizeWorkerSourceLabel(42)).toBeUndefined()
+  })
+
+  it('asks controllers to self-report a sourceLabel in the scheduler skill template', () => {
+    const text = buildWorkerSkillTemplate({ address: 'http://127.0.0.1:17890/mcp', projects: [] })
+    expect(text).toContain('sourceLabel')
   })
 })

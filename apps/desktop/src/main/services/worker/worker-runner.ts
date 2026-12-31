@@ -114,7 +114,13 @@ export async function startWorkerTaskRun(
       modelId,
       mode: 'agent',
       workerTaskId: task.id,
+      ...(task.sourceLabel ? { workerLabel: task.sourceLabel } : {}),
     })
+  // 旧会话（任务创建时还没有来源标注）在后续返工时补上标签；已存在的不覆盖。
+  if (task.sourceLabel && session.workerLabel !== task.sourceLabel) {
+    deps.store.updateSession(session.id, { workerLabel: task.sourceLabel })
+    session.workerLabel = task.sourceLabel
+  }
 
   const mode = task.input.mode ?? 'write'
   const readonly = mode === 'readonly' || !config.allowFileWrite
@@ -191,6 +197,7 @@ export async function startWorkerTaskRun(
     input: prompt,
     visibleInput,
     source: 'worker',
+    ...(task.sourceLabel ? { sourceLabel: task.sourceLabel } : {}),
     channel: {
       provider: target.provider,
       baseUrl: target.baseUrl,
@@ -210,6 +217,7 @@ export async function startWorkerTaskRun(
   deps.sessionLog.appendTurnStart(session.id, runId, visibleInput, [], [], {
     modelId,
     source: 'worker',
+    ...(task.sourceLabel ? { sourceLabel: task.sourceLabel } : {}),
   })
   return { sessionId: session.id, runId, modelId }
 }

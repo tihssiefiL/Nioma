@@ -2759,8 +2759,8 @@ export function ChatView(): React.JSX.Element {
 
       {activeSession?.workerTaskId ? (
         <div className="alert">
-          本会话由外部 Agent 通过 MCP 下发（任务 {activeSession.workerTaskId}）。外部发起的消息标为「外部下发」，
-          你在这里的发言仍是普通用户消息；任务记录在「设置 → 外部接管」。
+          本会话由外部控制端「{activeSession.workerLabel || '外部'}」通过 MCP 下发（任务 {activeSession.workerTaskId}）。
+          外部发起的消息标为「{activeSession.workerLabel || '外部'} 下发」，你在这里的发言仍是普通用户消息；任务记录在「设置 → 外部接管」。
         </div>
       ) : null}
 
@@ -3128,6 +3128,7 @@ const MessageArticle = memo(function MessageArticle({
 }: MessageArticleProps): React.JSX.Element {
   const actions = actionsRef
   const toolSteps = streaming ? (liveToolSteps ?? EMPTY_STEPS) : (message.steps ?? EMPTY_STEPS)
+  const sourceLabel = message.sourceLabel || '外部'
 
   function renderMessageActions(): React.JSX.Element {
     const disabled = runBusy
@@ -3254,7 +3255,7 @@ const MessageArticle = memo(function MessageArticle({
           {message.role === 'user' ? (
             message.source === 'worker' ? (
               <>
-                外部下发
+                {sourceLabel} 下发
                 <span className="worker-turn-tag">MCP</span>
               </>
             ) : (

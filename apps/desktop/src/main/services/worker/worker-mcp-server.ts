@@ -342,6 +342,11 @@ export class WorkerMcpServer {
 
     if (method === 'initialize') {
       const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : undefined
+      // 自报名字/缩写：标准 clientInfo.name（客户端自带的，不需额外配置），仅用于来源标注。
+      const clientInfo = asArgs(params.clientInfo)
+      if (typeof clientInfo.name === 'string' && clientInfo.name.trim()) {
+        this.service.noteClientSelfName(client.id, clientInfo.name)
+      }
       this.record({ kind: method, clientId: client.id })
       this.writeJson(res, 200, {
         jsonrpc: '2.0',
@@ -351,7 +356,8 @@ export class WorkerMcpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: this.version },
           instructions: [
-            'Nioma 外部接管 V2：创建、追加、重试后若返回 nextCall，必须在当前对话轮次按其参数持续调用 wait_task（或 get_task_result），直到终态、暂停或待交互。',
+            '外部接管 V2：创建、追加、重试后若返回 nextCall，必须在当前对话轮次按其参数持续调用 wait_task（或 get_task_result），直到终态、暂停或待交互。',
+            '来源标注：调用 create_task / continue_session 时请通过 sourceLabel 传你自己的名字或缩写（≤12 字，如 codex / claude / cursor）；不传时桌面端按接入客户端名称标注，仍为空则显示「外部」。',
             '单次等待超时不是任务执行超时；不要重复创建任务。MCP 不能主动唤醒已结束的对话。',
             '实时事件可用 GET /mcp（Accept: text/event-stream，支持 Last-Event-ID）或 watch_task/get_task_events 按 cursor 读取。',
             '文件/命令/Git 等受控工具默认关闭，且按客户端能力授权；未授权工具不会出现，调用也会被拒绝。',

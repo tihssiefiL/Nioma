@@ -47,6 +47,8 @@ interface TurnStartEvent {
   advisor?: { expertName: string; advice: string }
   /** 自动发起的轮次来源；缺省为用户本人发言。 */
   source?: 'worker' | 'schedule'
+  /** `source: 'worker'` 时外部控制端自报的名字或缩写；缺省回退「外部」。 */
+  sourceLabel?: string
   /** 本轮是“继续任务”的恢复轮次：来源轮次与是否自动恢复（第二十一轮）。 */
   recovery?: { fromTurnId: string; auto?: boolean }
   at: number
@@ -399,6 +401,8 @@ export function foldSessionEvents(
       modelId?: string
       advisor?: { expertName: string; advice: string }
       source?: 'worker' | 'schedule'
+      /** 外部控制端自报的名字或缩写；缺省回退「外部」。 */
+      sourceLabel?: string
       recovery?: { fromTurnId: string; auto?: boolean }
       at: number
     }
@@ -424,6 +428,7 @@ export function foldSessionEvents(
         ...(event.modelId ? { modelId: event.modelId } : {}),
         ...(event.advisor ? { advisor: event.advisor } : {}),
         ...(event.source ? { source: event.source } : {}),
+        ...(event.sourceLabel ? { sourceLabel: event.sourceLabel } : {}),
         ...(event.recovery ? { recovery: event.recovery } : {}),
         at: event.at,
       })
@@ -522,6 +527,7 @@ export function foldSessionEvents(
         ...(start.modelId ? { modelId: start.modelId } : {}),
         ...(start.advisor ? { advisor: start.advisor } : {}),
         ...(start.source ? { source: start.source } : {}),
+        ...(start.sourceLabel ? { sourceLabel: start.sourceLabel } : {}),
         text: '',
         status: 'interrupted',
         changes: recovered.get(turnId) ?? [],
@@ -564,6 +570,7 @@ export function foldSessionEvents(
       ...(start?.modelId ? { modelId: start.modelId } : {}),
       ...(start?.advisor ? { advisor: start.advisor } : {}),
       ...(start?.source ? { source: start.source } : {}),
+      ...(start?.sourceLabel ? { sourceLabel: start.sourceLabel } : {}),
       ...(start?.recovery ? { recovery: start.recovery } : {}),
       text: end.text,
       status: end.status,
@@ -680,6 +687,7 @@ export class SessionLog {
       modelId?: string
       advisor?: { expertName: string; advice: string }
       source?: 'worker' | 'schedule'
+      sourceLabel?: string
       quotes?: SelectionQuote[]
       recovery?: { fromTurnId: string; auto?: boolean }
     } = {},
@@ -694,6 +702,7 @@ export class SessionLog {
       ...(meta.modelId ? { modelId: meta.modelId } : {}),
       ...(meta.advisor ? { advisor: meta.advisor } : {}),
       ...(meta.source ? { source: meta.source } : {}),
+      ...(meta.sourceLabel ? { sourceLabel: meta.sourceLabel } : {}),
       ...(meta.recovery ? { recovery: meta.recovery } : {}),
       at: Date.now(),
     })

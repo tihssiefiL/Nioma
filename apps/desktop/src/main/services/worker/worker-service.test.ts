@@ -196,6 +196,39 @@ describe('WorkerService', () => {
     expect(turns[0]?.source).toBe('worker')
   })
 
+  it('persists a controller self-reported source label on task, session and turn', async () => {
+    const ctx = setup()
+    const created = ctx.service.createTask(ctx.baseInput, 'codex')
+    await flush()
+    expect(ctx.service.getTask(created.id).sourceLabel).toBe('codex')
+    const run = ctx.runs[0]!
+    expect(run.payload.sourceLabel).toBe('codex')
+    const session = ctx.projectStore.getSession(run.sessionId)!
+    expect(session.workerLabel).toBe('codex')
+    expect(ctx.sessionLog.readTurns(session.id)[0]?.sourceLabel).toBe('codex')
+
+    // 未自报时不写标签，界面统一回退「外部」。
+    const plain = ctx.service.createTask({ ...ctx.baseInput, title: '无标签', mode: 'readonly' })
+    await flush()
+    const plainRun = ctx.runs.at(-1)!
+    expect(ctx.service.getTask(plain.id).sourceLabel).toBeUndefined()
+    expect(ctx.projectStore.getSession(plainRun.sessionId)?.workerLabel).toBeUndefined()
+    expect(ctx.sessionLog.readTurns(plainRun.sessionId)[0]?.sourceLabel).toBeUndefined()
+    expect(plainRun.payload.sourceLabel).toBeUndefined()
+  })
+
+  it('prefers explicit sourceLabel over initialize self name and configured client name', () => {
+    const ctx = setup()
+    const { client } = ctx.service.createClient('cursor')
+    expect(ctx.service.sourceLabelForClient(client, 'cc')).toBe('cc')
+    expect(ctx.service.sourceLabelForClient(client)).toBe('Cursor')
+    ctx.service.noteClientSelfName(client.id, 'claude-code')
+    const updated = ctx.configStore.getClient(client.id)!
+    expect(updated.reportedName).toBe('claude-code')
+    expect(ctx.service.sourceLabelForClient(updated)).toBe('claude-code')
+    expect(ctx.service.sourceLabelForClient(updated, '  explicit\n')).toBe('explicit')
+  })
+
   it('serializes write tasks of the same project and allows readonly tasks in parallel', async () => {
     const ctx = setup({ maxConcurrentTasks: 3 })
     const w1 = ctx.service.createTask(ctx.baseInput)

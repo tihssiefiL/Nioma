@@ -5,6 +5,7 @@ import {
   isTerminalWorkerStatus,
   isWorkerTaskStatus,
   normalizeWorkerTaskInput,
+  sanitizeWorkerSourceLabel,
   type WorkerMessage,
   type WorkerTask,
   type WorkerTaskInput,
@@ -63,8 +64,13 @@ export class WorkerTaskStore {
     return found ? cloneTask(found) : undefined
   }
 
-  create(input: WorkerTaskInput, now = Date.now(), options: { sessionId?: string; origin?: 'task' | 'session' } = {}): WorkerTask {
+  create(
+    input: WorkerTaskInput,
+    now = Date.now(),
+    options: { sessionId?: string; origin?: 'task' | 'session'; sourceLabel?: string } = {},
+  ): WorkerTask {
     const normalized = normalizeWorkerTaskInput(input)
+    const sourceLabel = sanitizeWorkerSourceLabel(options.sourceLabel)
     const task: WorkerTask = {
       id: `wt-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       projectId: normalized.projectId,
@@ -75,6 +81,7 @@ export class WorkerTaskStore {
       messages: [],
       ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       ...(options.origin ? { origin: options.origin } : {}),
+      ...(sourceLabel ? { sourceLabel } : {}),
     }
     this.tasks = [...this.tasks, task]
     this.prune()

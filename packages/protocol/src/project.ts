@@ -190,6 +190,8 @@ export interface SessionCreateInput {
   expertId?: string
   /** 外部接管任务创建的会话：记录任务 id，用于侧栏标注与历史区分。 */
   workerTaskId?: string
+  /** 创建该会话的外部控制端显示名/缩写；缺省回退「外部」。 */
+  workerLabel?: string
 }
 
 export interface SessionInfo {
@@ -263,6 +265,8 @@ export interface SessionInfo {
   flow?: SessionFlow
   /** 外部接管任务创建的会话：记录任务 id，侧栏据此标出「外部任务」。 */
   workerTaskId?: string
+  /** 创建该会话的外部控制端显示名/缩写；缺省回退「外部」。 */
+  workerLabel?: string
 }
 
 /**

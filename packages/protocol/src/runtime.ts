@@ -254,6 +254,8 @@ export interface RuntimePayloadMap {
      */
     visibleInput?: string
     source?: 'worker'
+    /** `source: 'worker'` 时外部控制端自报的名字或缩写；缺省回退「外部」。 */
+    sourceLabel?: string
     /**
      * Where this run continues from, when the conversation is on a rewound
      * branch:
@@ -330,6 +332,7 @@ export type RuntimeEvent =
       kind: 'event'
       type: 'run.started'
       source?: 'worker'
+      sourceLabel?: string
       scheduledInput?: string
       /** “继续任务”等由宿主生成的可见输入；与模型实际提示词分离。 */
       visibleInput?: string
@@ -425,6 +428,7 @@ export type RuntimeEvent =
        */
       type: 'run.snapshot'
       source?: 'worker'
+      sourceLabel?: string
       usage?: Usage
       runId: string
       sessionId: string

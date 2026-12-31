@@ -192,6 +192,51 @@ describe('WorkerMcpServer', () => {
     }
   })
 
+  it('records controller self-reported names and prefers explicit task sourceLabel', async () => {
+    const ctx = await setup()
+    try {
+      await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-code', version: '1.0' } },
+      })
+      expect(ctx.service.snapshot().clients[0]?.reportedName).toBe('claude-code')
+
+      const fallback = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'create_task',
+          arguments: { projectId: ctx.project.id, waitSeconds: 0, title: '自报', description: '描述' },
+        },
+      })
+      const fallbackTask = ctx.service.getTask(fallback.json.result.structuredContent.taskId as string)
+      expect(fallbackTask.sourceLabel).toBe('claude-code')
+
+      const explicit = await rpc(ctx.address, ctx.token, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'create_task',
+          arguments: {
+            projectId: ctx.project.id,
+            waitSeconds: 0,
+            title: '显式',
+            description: '描述',
+            sourceLabel: 'cursor',
+          },
+        },
+      })
+      const explicitTask = ctx.service.getTask(explicit.json.result.structuredContent.taskId as string)
+      expect(explicitTask.sourceLabel).toBe('cursor')
+    } finally {
+      await ctx.server.stop()
+    }
+  })
+
   it('handles initialize, tools/list and a full task round-trip over HTTP', async () => {
     const ctx = await setup()
     try {

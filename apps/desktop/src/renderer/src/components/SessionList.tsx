@@ -536,9 +536,9 @@ export function SessionList(): React.JSX.Element {
             {session.workerTaskId ? (
               <span
                 className="worker-session-tag"
-                title="由外部 Agent 通过 MCP 下发，记录在「设置 → 外部接管」"
+                title={`由外部控制端「${session.workerLabel || '外部'}」通过 MCP 下发，记录在「设置 → 外部接管」`}
               >
-                外部
+                {session.workerLabel || '外部'}
               </span>
             ) : null}
             {collapsed && childCount > 0 ? (

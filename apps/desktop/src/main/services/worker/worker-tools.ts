@@ -46,6 +46,13 @@ const taskSelector = {
   sessionId: { type: 'string', description: '外部任务对应的会话 ID' },
 }
 
+/** 控制端自报的来源名/缩写：仅用于桌面端会话标签与「XX 下发」标注。 */
+const sourceLabel = {
+  type: 'string',
+  description:
+    '可选：你自己的名字或缩写（≤12 字，如 codex / claude / cursor / 手机），用于桌面端标识任务来源；不传时按接入客户端名称，仍为空则显示「外部」。',
+}
+
 function asArgs(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -258,13 +265,17 @@ export const WORKER_TOOLS: WorkerToolDefinition[] = [
         priority: { type: 'string', enum: ['low', 'normal', 'high'] },
         mode: { type: 'string', enum: ['write', 'readonly'] },
         timeoutSeconds: { type: 'number' },
+        sourceLabel,
       },
       required: ['projectId', 'title', 'description'],
     },
     run: async (args, ctx) => {
       ctx.service.assertClientProject(ctx.client, str(args.projectId))
       const seconds = parseWait(args.waitSeconds, 20)
-      const task = ctx.service.createTask(args)
+      const task = ctx.service.createTask(
+        args,
+        ctx.service.sourceLabelForClient(ctx.client, args.sourceLabel),
+      )
       ctx.service.assertClientProject(ctx.client, task.projectId)
       const finalTask = seconds > 0 ? await pollTask(ctx, task.id, seconds) : ctx.service.getTask(task.id)
       return resultPayload(ctx.service, finalTask)
@@ -720,6 +731,7 @@ export const WORKER_TOOLS: WorkerToolDefinition[] = [
       properties: {
         sessionId: { type: 'string' },
         content: { type: 'string' },
+        sourceLabel,
         waitSeconds,
       },
       required: ['sessionId', 'content'],
@@ -728,6 +740,7 @@ export const WORKER_TOOLS: WorkerToolDefinition[] = [
       const task = ctx.service.continueSession(ctx.client, {
         sessionId: requireStr(args, 'sessionId'),
         content: str(args.content),
+        ...(str(args.sourceLabel) ? { sourceLabel: str(args.sourceLabel) } : {}),
       })
       const seconds = parseWait(args.waitSeconds, 20)
       const finalTask = seconds > 0 ? await pollTask(ctx, task.id, seconds) : task

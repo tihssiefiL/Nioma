@@ -28,6 +28,17 @@ interface WorkerFile {
  * Token 明文不落这个文件（存 SecretStore），这里只留客户端身份与最近使用时间。
  * 与 schedules / channel 配置同构：单 JSON 文件、内存投影、原子写回。
  */
+/** 客户端自报名字落盘前的收窄：去控制字符、折叠空白、限长。 */
+function sanitizeReportedName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned ? cleaned.slice(0, 60) : undefined
+}
+
 export class WorkerConfigStore {
   private config: WorkerConfig = { ...DEFAULT_WORKER_CONFIG, allowedProjectIds: [] }
   private clients: WorkerClient[] = []
@@ -193,6 +204,22 @@ export class WorkerConfigStore {
     if (touched) this.save()
   }
 
+  /** 记录客户端在 MCP initialize 里自报的名字（仅作来源标注）；没变化不落盘。 */
+  noteClientReportedName(id: string, name: unknown): WorkerClient | undefined {
+    const cleaned = sanitizeReportedName(name)
+    const existing = this.clients.find((client) => client.id === id)
+    if (!existing) return undefined
+    if (!cleaned || existing.reportedName === cleaned) return { ...existing }
+    let updated: WorkerClient | undefined
+    this.clients = this.clients.map((client) => {
+      if (client.id !== id) return client
+      updated = { ...client, reportedName: cleaned }
+      return updated
+    })
+    if (updated) this.save()
+    return updated ? { ...updated } : undefined
+  }
+
   private load(): void {
     if (!existsSync(this.file)) return
     try {
@@ -225,6 +252,9 @@ export class WorkerConfigStore {
                   }
                 : {}),
               ...(client.allowOrdinarySessions === true ? { allowOrdinarySessions: true } : {}),
+              ...(typeof client.reportedName === 'string' && client.reportedName.trim()
+                ? { reportedName: sanitizeReportedName(client.reportedName) }
+                : {}),
             }))
         : []
       this.requests = Array.isArray(parsed.projectRequests)

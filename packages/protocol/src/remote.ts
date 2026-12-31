@@ -463,6 +463,8 @@ export interface RemoteConversation {
    */
   lastTaskResult?: RemoteTaskResult
   workerTaskId?: string
+  /** 外部控制端自报的来源名（来自任务或设备）；缺省回退「外部」。 */
+  workerLabel?: string
 }
 
 export interface RemoteTaskResult {
@@ -1070,6 +1072,8 @@ export interface RemoteSubmitParams {
   mode?: RemoteSubmitMode
   /** 请求有效期绝对时间；超过桌面当前时间即拒绝。 */
   expiresAt: number
+  /** 手机端自报的名字或缩写（如 App 名/设备简称）；缺省用配对设备名，仍为空回退「外部」。 */
+  sourceLabel?: string
 }
 
 export interface RemoteTasksListParams {

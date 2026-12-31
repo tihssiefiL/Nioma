@@ -1509,7 +1509,7 @@ app.whenReady().then(async () => {
         .map((session) => ({ session, scope: remoteSessionVisibility(session, projects) }))
         .filter((item): item is { session: (typeof item)['session']; scope: 'project' | 'general' } => item.scope !== null)
         .map(({ session, scope }) => {
-          const { id, projectId, title, updatedAt, workerTaskId, starred, archived } = session
+          const { id, projectId, title, updatedAt, workerTaskId, workerLabel, starred, archived } = session
           const lastRunId = lastRemoteRuns.get(id)
           // lastRunId 在 run.finished 时更新，对应轮次已落盘：真实终态供手机区分成功/失败/停止。
           const lastTurn = lastRunId ? sessionLog.getTurn(id, lastRunId) : undefined
@@ -1537,6 +1537,7 @@ app.whenReady().then(async () => {
             ...(starred ? { starred: true } : {}),
             ...(archived !== undefined ? { archived } : {}),
             ...(workerTaskId ? { workerTaskId } : {}),
+            ...(workerLabel ? { workerLabel } : {}),
             ...(pendingId ? { pendingInteractionId: pendingId } : {}),
             ...(lastRunId ? { lastRunId } : {}),
             ...(lastTurn ? { lastRunStatus: lastTurn.status } : {}),

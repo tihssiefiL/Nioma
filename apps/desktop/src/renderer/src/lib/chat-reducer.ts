@@ -176,6 +176,7 @@ export function appendUserTurn(
   startedAt = Date.now(),
   recovery?: { fromTurnId: string; auto?: boolean },
   source?: 'worker',
+  sourceLabel?: string,
 ): SessionChatState {
   const next = [...state.messages]
   next.push(
@@ -192,6 +193,7 @@ export function appendUserTurn(
       ...(pickedElements && pickedElements.length > 0 ? { pickedElements } : {}),
       ...(quotes && quotes.length > 0 ? { quotes } : {}),
       ...(source ? { source } : {}),
+      ...(sourceLabel ? { sourceLabel } : {}),
       ...(recovery ? { recovery } : {}),
     },
     {
@@ -410,6 +412,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         event.startedAt,
         event.recovery,
         event.source,
+        event.sourceLabel,
       )
     }
     // A new turn begins: fresh step list, open the steps panel, mark streaming.
@@ -533,6 +536,7 @@ export function applyEvent(state: SessionChatState, event: RuntimeEvent): Sessio
         role: 'user',
         text: event.input,
         ...(event.source ? { source: event.source } : {}),
+        ...(event.sourceLabel ? { sourceLabel: event.sourceLabel } : {}),
         turnId: event.runId,
         // 快照的 startedAt 取自会话日志的 turn/start：刷新后用户气泡仍能标注发送时间。
         startedAt: event.startedAt,
@@ -777,6 +781,7 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
         ...(turn.quotes?.length ? { quotes: turn.quotes } : {}),
         ...(turn.advisor ? { advisor: turn.advisor } : {}),
         ...(turn.source === 'worker' ? { source: 'worker' as const } : {}),
+        ...(turn.sourceLabel ? { sourceLabel: turn.sourceLabel } : {}),
         ...(turn.recovery ? { recovery: turn.recovery } : {}),
       },
       {
