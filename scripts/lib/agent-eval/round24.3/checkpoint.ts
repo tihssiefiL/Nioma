@@ -546,47 +546,78 @@ function ensureRunBinding(paths: RunStatePaths): void {
     checkpointFile: basename(paths.checkpointPath),
     createdAt: new Date().toISOString(),
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const payload = JSON.stringify(record, null, 2)
+  // 原子创建绑定文件（临时文件 + link），避免并发进程读到半写入内容误判为损坏。
+  const tempPath = join(
+    paths.runDir,
+    `.run-binding-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`,
+  )
+  let created = false
+  let exists = false
+  try {
+    writeFileSync(tempPath, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    created = true
     try {
-      writeFileSync(paths.bindingPath, JSON.stringify(record, null, 2), {
-        encoding: 'utf8',
-        flag: 'wx',
-        mode: 0o600,
-      })
+      linkSync(tempPath, paths.bindingPath)
       return
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      let existing: unknown
-      try {
-        existing = JSON.parse(readFileSync(paths.bindingPath, 'utf8'))
-      } catch {
-        throw new Error(
-          `run 绑定文件损坏（${paths.bindingPath}）：拒绝继续，避免绕过 runId 与预算绑定。` +
-            manualLockRecoveryInstructions(paths),
-        )
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'EEXIST') {
+        exists = true
+      } else if (code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EXDEV') {
+        // 文件系统不支持硬链接：退化为 O_EXCL 直写。
+        try {
+          writeFileSync(paths.bindingPath, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+          return
+        } catch (fallbackError) {
+          if ((fallbackError as NodeJS.ErrnoException).code === 'EEXIST') {
+            exists = true
+          } else {
+            throw fallbackError
+          }
+        }
+      } else {
+        throw error
       }
-      const binding = existing as Partial<typeof record>
-      if (!binding || binding.runId !== paths.runId) {
-        throw new Error(
-          `run 绑定文件 runId 不一致（期望 ${paths.runId}，实际 ${String(binding?.runId)}）：${paths.bindingPath}`,
-        )
-      }
-      if (
-        typeof binding.stateDir !== 'string' ||
-        normalizeRealPath(binding.stateDir) !== paths.stateDir
-      ) {
-        throw new Error(
-          `runId=${paths.runId} 已绑定到其他评测状态目录（${String(binding?.stateDir)}），` +
-            `当前状态目录 ${paths.stateDir}：拒绝重新获取预算，请使用原状态目录或新的 runId`,
-        )
-      }
-      if (binding.checkpointFile !== basename(paths.checkpointPath)) {
-        throw new Error(
-          `runId=${paths.runId} 的绑定 checkpoint 文件名不一致（期望 ${basename(paths.checkpointPath)}，实际 ${String(binding.checkpointFile)}）`,
-        )
-      }
-      return
     }
+  } finally {
+    if (created) {
+      try {
+        unlinkSync(tempPath)
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (!exists) return
+  let existing: unknown
+  try {
+    existing = JSON.parse(readFileSync(paths.bindingPath, 'utf8'))
+  } catch {
+    throw new Error(
+      `run 绑定文件损坏（${paths.bindingPath}）：拒绝继续，避免绕过 runId 与预算绑定。` +
+        manualLockRecoveryInstructions(paths),
+    )
+  }
+  const binding = existing as Partial<typeof record>
+  if (!binding || binding.runId !== paths.runId) {
+    throw new Error(
+      `run 绑定文件 runId 不一致（期望 ${paths.runId}，实际 ${String(binding?.runId)}）：${paths.bindingPath}`,
+    )
+  }
+  if (
+    typeof binding.stateDir !== 'string' ||
+    normalizeRealPath(binding.stateDir) !== paths.stateDir
+  ) {
+    throw new Error(
+      `runId=${paths.runId} 已绑定到其他评测状态目录（${String(binding?.stateDir)}），` +
+        `当前状态目录 ${paths.stateDir}：拒绝重新获取预算，请使用原状态目录或新的 runId`,
+    )
+  }
+  if (binding.checkpointFile !== basename(paths.checkpointPath)) {
+    throw new Error(
+      `runId=${paths.runId} 的绑定 checkpoint 文件名不一致（期望 ${basename(paths.checkpointPath)}，实际 ${String(binding.checkpointFile)}）`,
+    )
   }
 }
 
