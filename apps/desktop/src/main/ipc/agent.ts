@@ -1,6 +1,7 @@
 import { app, ipcMain } from 'electron'
 import {
   AGENT_IPC,
+  inTaskCenterScope,
   describeError,
   normalizeMcpSessionChoice,
   pickChannelModel,
@@ -198,15 +199,20 @@ export function registerAgentIpc(
     return todoStore.list(projectId)
   }
   ipcMain.handle(AGENT_IPC.JOBS, (_event, projectId: unknown) => {
-    if (typeof projectId !== 'string' || !store.getProject(projectId)) throw new Error('项目不存在')
-    return runtime.listJobs(store.listSessions(projectId).map(session => session.id))
+    if (projectId !== null && (typeof projectId !== 'string' || !projectId || !store.getProject(projectId))) {
+      throw new Error('项目不存在')
+    }
+    const sessions = projectId === null ? store.listAllSessions() : store.listSessions(projectId)
+    return runtime.listJobs(sessions.filter(s => inTaskCenterScope(s, projectId)).map(s => s.id))
   })
   ipcMain.handle(AGENT_IPC.CANCEL_JOB, (_event, projectId: unknown, sessionId: unknown, id: unknown) => {
-    if (typeof projectId !== 'string' || !projectId || typeof sessionId !== 'string' || !sessionId ||
-        typeof id !== 'string' || !id || store.getSession(sessionId)?.projectId !== projectId) {
+    const session = typeof sessionId === 'string' && sessionId && store.getSession(sessionId)
+    if (!session || typeof id !== 'string' || !id ||
+        (projectId !== null && (typeof projectId !== 'string' || !projectId || !store.getProject(projectId))) ||
+        !inTaskCenterScope(session, projectId)) {
       throw new Error('后台作业与项目不匹配')
     }
-    return runtime.cancelJob(sessionId, id)
+    return runtime.cancelJob(session.id, id)
   })
   ipcMain.handle(AGENT_IPC.STEER, async (_event, id: unknown, run: unknown, text: unknown) => {
     const session = typeof id === 'string' && store.getSession(id)

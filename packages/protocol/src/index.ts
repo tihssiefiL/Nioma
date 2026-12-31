@@ -152,7 +152,7 @@ export type {
   StoreRebuildCandidate,
   StoreRecoveryStatus,
 } from './project'
-export { collectChildSessionIds, sessionScopeOf } from './project'
+export { collectChildSessionIds, sessionScopeOf, inTaskCenterScope, type TaskCenterScope } from './project'
 export {
   assertGitPreferences,
   DEFAULT_GIT_PREFERENCES,

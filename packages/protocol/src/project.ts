@@ -133,6 +133,18 @@ export function sessionScopeOf(session: { scope?: SessionScope; mode: SessionMod
   return session.scope ?? (session.mode === 'chat' ? 'general' : 'project')
 }
 
+/** 任务中心沿用项目 ID，只有显式 null 表示所有通用会话。 */
+export type TaskCenterScope = string | null
+
+export function inTaskCenterScope(
+  session: Pick<SessionInfo, 'scope' | 'mode' | 'projectId'>,
+  projectId: TaskCenterScope,
+): boolean {
+  return projectId === null
+    ? sessionScopeOf(session) === 'general'
+    : !!projectId && sessionScopeOf(session) === 'project' && session.projectId === projectId
+}
+
 /**
  * 会话的业务流程。与 `SessionMode` 正交：一个分析会话仍然是 Agent 会话。
  */

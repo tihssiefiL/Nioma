@@ -420,9 +420,9 @@ const api = {
       input: import('@nioma/protocol').AgentContinueInput,
     ): Promise<{ runId: string; fromTurnId: string }> =>
       ipcRenderer.invoke(AGENT_IPC.CONTINUE, input),
-    jobs: (projectId: string): Promise<import('@nioma/protocol').ProjectJob[]> =>
+    jobs: (projectId: import('@nioma/protocol').TaskCenterScope): Promise<import('@nioma/protocol').ProjectJob[]> =>
       ipcRenderer.invoke(AGENT_IPC.JOBS, projectId),
-    cancelJob: (projectId: string, sessionId: string, id: string): Promise<void> =>
+    cancelJob: (projectId: import('@nioma/protocol').TaskCenterScope, sessionId: string, id: string): Promise<void> =>
       ipcRenderer.invoke(AGENT_IPC.CANCEL_JOB, projectId, sessionId, id),
     steer: (sessionId: string, runId: string, text: string): Promise<void> =>
       ipcRenderer.invoke(AGENT_IPC.STEER, sessionId, runId, text),

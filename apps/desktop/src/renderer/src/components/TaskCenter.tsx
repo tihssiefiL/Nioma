@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
-import type { ProjectJob, SessionInfo } from '@nioma/protocol'
+import { inTaskCenterScope, type ProjectJob, type SessionInfo, type TaskCenterScope } from '@nioma/protocol'
 import { activeSessionIdAtom } from '../atoms/session-atoms'
 import { sessionIndicatorAtom } from '../atoms/session-status-atoms'
 import { pendingInteractionsAtom } from '../atoms/interaction-atoms'
@@ -26,11 +26,14 @@ interface Row {
 }
 
 export function TaskCenter({ projectId, name, sessions }: {
-  projectId: string
+  projectId: TaskCenterScope
   name: string
   sessions: SessionInfo[]
 }) {
-  const [open, setOpen] = useState(false)
+  // null 是 Chat，undefined 表示抽屉关闭。
+  const [openScope, setOpenScope] = useState<TaskCenterScope>()
+  const open = openScope === projectId
+  if (openScope !== undefined && !open) setOpenScope(undefined)
   const indicators = useAtomValue(sessionIndicatorAtom)
   const queues = useAtomValue(turnQueuesAtom)
   const [filter, setFilter] = useState<Status | 'all'>('all')
@@ -74,7 +77,7 @@ export function TaskCenter({ projectId, name, sessions }: {
     }
   }
 
-  const scoped = sessions.filter(s => s.mode === 'agent' && s.projectId === projectId)
+  const scoped = sessions.filter(s => inTaskCenterScope(s, projectId))
   const sessionStatus = (session: SessionInfo): SessionIndicatorStatus | 'queued' | null =>
     indicators.get(session.id) ?? (session.status === 'running' ? 'running' : queues[session.id] ? 'queued' : null)
   const attention = scoped.filter(s => sessionStatus(s) === 'blocked').length
@@ -89,7 +92,8 @@ export function TaskCenter({ projectId, name, sessions }: {
     aria-haspopup="dialog" onClick={() => {
     setFilter('all')
     setJobs([])
-    setOpen(true)
+    setError('')
+    setOpenScope(projectId)
   }}>
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
       stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -135,7 +139,7 @@ export function TaskCenter({ projectId, name, sessions }: {
   const visible = filter === 'all' ? rows : rows.filter(row => matches(row, filter))
   return <>
     {entry}
-    <Drawer open onClose={() => setOpen(false)} title={`任务中心 · ${name}`} size={500}
+    <Drawer open onClose={() => setOpenScope(undefined)} title={`任务中心 · ${name}`} size={500}
       description="会话状态、待发消息和本次运行的后台作业">
       <div className="task-center-tabs" role="group" aria-label="按任务状态筛选">
         {(['all', ...order] as const).map(key => {
@@ -157,7 +161,7 @@ export function TaskCenter({ projectId, name, sessions }: {
         <div className="task-center-actions">
           {row.job?.status === 'running' && <Button variant="danger" disabled={!!stopping || !!error}
             onClick={() => void stop(row.job!)}>停止作业</Button>}
-          <Button onClick={() => { setActive(row.sessionId); setOpen(false) }}>
+          <Button onClick={() => { setActive(row.sessionId); setOpenScope(undefined) }}>
             {row.status === 'blocked' ? '去处理' : '打开会话'}
           </Button>
         </div>

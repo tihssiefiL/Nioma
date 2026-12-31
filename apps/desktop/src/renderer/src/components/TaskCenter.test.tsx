@@ -66,3 +66,53 @@ it('marks in-progress sessions on the entry without mixing them with pending att
   expect(entry.textContent).toContain('任务中心')
   expect(jobs).not.toHaveBeenCalled()
 })
+
+it('includes general and legacy Chat sessions, isolates jobs and stops only the selected job', async () => {
+  const jobs = vi.fn(async () => ['general', 'project'].map(sessionId => ({
+    id: 'job-' + sessionId, command: 'run-' + sessionId, sessionId, startedAt: 1, status: 'running',
+  })))
+  const cancelJob = vi.fn(async () => {})
+  vi.stubGlobal('nioma', { agent: { jobs, cancelJob } })
+  const store = createStore()
+  const base: SessionInfo = {
+    id: 'general', projectId: '', mode: 'agent', scope: 'general', title: '通用助手',
+    channelId: '', modelId: '', status: 'running', createdAt: 1, updatedAt: 1,
+  }
+  const sessions: SessionInfo[] = [
+    base,
+    { ...base, id: 'legacy', scope: undefined, mode: 'chat', title: '旧对话' },
+    { ...base, id: 'off', tools: 'off', title: '关闭工具' },
+    { ...base, id: 'project', projectId: 'p1', scope: 'project', title: '项目任务' },
+  ]
+  render(<Provider store={store}><TaskCenter name="Chat" projectId={null} sessions={sessions} /></Provider>)
+  fireEvent.click(screen.getByRole('button', { name: '任务中心，3 进行中' }))
+  await screen.findByText('run-general')
+  expect(jobs).toHaveBeenCalledWith(null)
+  expect(screen.getByText('旧对话')).toBeTruthy()
+  expect(screen.getByText('关闭工具')).toBeTruthy()
+  expect(screen.queryByText('项目任务')).toBeNull()
+  expect(screen.queryByText('run-project')).toBeNull()
+  fireEvent.click(screen.getByText('停止作业'))
+  expect(cancelJob).not.toHaveBeenCalled()
+  const { getDefaultStore } = await import('jotai')
+  const { confirmRequestAtom } = await import('../ui/Modal')
+  const request = getDefaultStore().get(confirmRequestAtom)
+  expect(request?.options.content).toBe('run-general')
+  getDefaultStore().set(confirmRequestAtom, null)
+  request!.resolve(true)
+  await vi.waitFor(() => expect(cancelJob).toHaveBeenCalledWith(null, 'general', 'job-general'))
+})
+
+it('keeps the entry mounted and closes the previous drawer across mode switches', () => {
+  vi.stubGlobal('nioma', { agent: { jobs: vi.fn(async () => []) } })
+  const project = <TaskCenter name="测试" projectId="p1" sessions={[]} />
+  const { rerender } = render(project)
+  const entry = screen.getByRole('button', { name: '任务中心' })
+  fireEvent.click(entry)
+  rerender(<TaskCenter name="Chat" projectId={null} sessions={[]} />)
+  expect(screen.getByRole('button', { name: '任务中心' })).toBe(entry)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  rerender(project)
+  expect(screen.getByRole('button', { name: '任务中心' })).toBe(entry)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})

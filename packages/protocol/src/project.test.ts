@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { collectChildSessionIds, type SessionInfo } from './project'
+import { collectChildSessionIds, inTaskCenterScope, type SessionInfo } from './project'
 
 function session(id: string, patch: Partial<SessionInfo> = {}): SessionInfo {
   return {
@@ -48,4 +48,16 @@ describe('collectChildSessionIds', () => {
     const sessions = [child('a', 'b'), child('b', 'a')]
     expect(collectChildSessionIds(sessions, 'a')).toEqual(['b'])
   })
+})
+
+it('isolates task centers by explicit scope before considering legacy project IDs', () => {
+  const general = session('g', { scope: 'general' })
+  const project = session('p')
+  expect(inTaskCenterScope(general, null)).toBe(true)
+  expect(inTaskCenterScope(general, 'p-1')).toBe(false)
+  expect(inTaskCenterScope(project, null)).toBe(false)
+  expect(inTaskCenterScope(project, 'p-1')).toBe(true)
+  expect(inTaskCenterScope(project, 'p-2')).toBe(false)
+  expect(inTaskCenterScope(session('legacy', { mode: 'chat' }), null)).toBe(true)
+  expect(inTaskCenterScope(session('empty', { projectId: '' }), '')).toBe(false)
 })
