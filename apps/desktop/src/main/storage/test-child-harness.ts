@@ -134,9 +134,10 @@ export async function resolve(specifier, context, nextResolve) {
     const candidate = firstExistingFile([subUrl, subUrl + '.ts', subUrl + '/index.ts'])
     if (candidate) return { url: pathToFileURL(candidate).href, shortCircuit: true }
   }
-  if ((specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/')) && context.parentURL?.startsWith('file:')) {
+  const absoluteSpecifier = specifier.startsWith('/') || /^[A-Za-z]:[\\/]/.test(specifier)
+  if ((specifier.startsWith('./') || specifier.startsWith('../') || absoluteSpecifier) && context.parentURL?.startsWith('file:')) {
     const parentPath = fileURLToPath(context.parentURL)
-    const base = resolvePath(dirname(parentPath), specifier)
+    const base = absoluteSpecifier ? resolvePath(specifier) : resolvePath(dirname(parentPath), specifier)
     const candidate = firstExistingFile([
       base,
       base + '.ts',
