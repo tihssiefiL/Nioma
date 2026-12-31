@@ -10,6 +10,12 @@
  * - 网络重试由 runner 统一放在同一预算管理器下（本客户端不自行重试）。
  */
 import type { ProviderKind } from './config'
+import {
+  analyzeDeepSeekCacheFields,
+  isDeepSeekModel,
+  resolveOpenAiCompatExtras,
+  type ThinkingMode,
+} from './deepseek-provider'
 
 export interface ProviderUsage {
   inputTokens: number | null
@@ -57,6 +63,8 @@ export interface ProviderRequest {
   signal?: AbortSignal
   baseUrl: string
   apiKey: string
+  /** 显式协议选项（Provider 隔离）；缺省按模型家族决定（DeepSeek 家族关闭思考模式）。 */
+  thinkingMode?: ThinkingMode
 }
 
 export interface ProviderClient {
@@ -304,14 +312,19 @@ export function serializeProviderRequestBody(request: {
   tools: unknown[]
   messages: Array<Record<string, unknown>>
   maxOutputTokens: number
+  thinkingMode?: ThinkingMode
 }): string {
   const maxTokens = Math.max(1, Math.trunc(request.maxOutputTokens))
   if (request.provider === 'openai-compatible') {
     const tools = request.tools
       .map((tool) => normalizeOpenAiTool(tool))
       .filter((tool): tool is Record<string, unknown> => tool !== null)
+    const protocolExtras = resolveOpenAiCompatExtras(request.provider, request.model, {
+      ...(request.thinkingMode ? { thinkingMode: request.thinkingMode } : {}),
+    })
     const body: Record<string, unknown> = {
       model: request.model,
+      ...protocolExtras,
       stream: false,
       max_tokens: maxTokens,
       messages: [
@@ -416,7 +429,11 @@ function parseOpenAiToolCalls(message: Record<string, unknown>, anomalies: strin
   return calls
 }
 
-function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
+function isDeepSeek(provider: ProviderKind, model: string | undefined | null): boolean {
+  return provider === 'openai-compatible' && isDeepSeekModel(model)
+}
+
+function parseOpenAiUsage(rawUsage: unknown, options: { deepseek?: boolean } = {}): ProviderUsage {
   if (rawUsage === undefined || rawUsage === null) {
     return {
       inputTokens: null,
@@ -443,6 +460,7 @@ function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
     }
   }
   let anomaly = false
+  const deepseek = options.deepseek === true
   const prompt = finiteNonNegative(usage.prompt_tokens)
   const completion = finiteNonNegative(usage.completion_tokens)
   if (usage.prompt_tokens !== undefined && prompt === null) anomaly = true
@@ -450,14 +468,29 @@ function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
   if (usage.prompt_tokens === undefined || usage.completion_tokens === undefined) anomaly = true
   const details = asObject(usage.prompt_tokens_details)
   let cached: number | null = null
-  if (details && details.cached_tokens !== undefined) {
+  if (deepseek) {
+    // DeepSeek：prompt_cache_hit_tokens / prompt_cache_miss_tokens / cached_tokens 交叉校验后归一。
+    const analysis = analyzeDeepSeekCacheFields(usage, prompt)
+    if (analysis.anomalies.includes('cached_tokens_exceeds_prompt')) anomaly = true
+    if (analysis.anomalies.some((item) => item !== 'cached_tokens_exceeds_prompt')) anomaly = true
+    cached = analysis.cacheReadTokens
+    if (analysis.cacheReadTokens !== null && prompt !== null && analysis.cacheReadTokens > prompt) {
+      anomaly = true
+      cached = null
+    }
+    if (details && details.cached_tokens !== undefined) {
+      const detailsCached = finiteNonNegative(details.cached_tokens)
+      if (detailsCached === null) anomaly = true
+    }
+    if (details && unknownBillingFields(details, ['cached_tokens']).length > 0) anomaly = true
+  } else if (details && details.cached_tokens !== undefined) {
     cached = finiteNonNegative(details.cached_tokens)
     if (cached === null) anomaly = true
     // OpenAI 语义：cached_tokens 是 prompt_tokens 的子集；超过 prompt_tokens 说明该实现口径不一致，
     // 不能安全拆分缓存/非缓存输入（避免重复计费），标记异常走保守记账。
     if (cached !== null && prompt !== null && cached > prompt) anomaly = true
   }
-  if (details && unknownBillingFields(details, ['cached_tokens']).length > 0) anomaly = true
+  if (!deepseek && details && unknownBillingFields(details, ['cached_tokens']).length > 0) anomaly = true
   const completionDetails = asObject(usage.completion_tokens_details)
   let reasoning: number | null = null
   if (completionDetails && completionDetails.reasoning_tokens !== undefined) {
@@ -470,15 +503,15 @@ function parseOpenAiUsage(rawUsage: unknown): ProviderUsage {
   ) {
     anomaly = true
   }
-  if (
-    unknownBillingFields(usage, [
-      'prompt_tokens',
-      'completion_tokens',
-      'total_tokens',
-      'prompt_tokens_details',
-      'completion_tokens_details',
-    ]).length > 0
-  ) {
+  const allowedUsageKeys = [
+    'prompt_tokens',
+    'completion_tokens',
+    'total_tokens',
+    'prompt_tokens_details',
+    'completion_tokens_details',
+    ...(deepseek ? ['prompt_cache_hit_tokens', 'prompt_cache_miss_tokens'] : []),
+  ]
+  if (unknownBillingFields(usage, allowedUsageKeys).length > 0) {
     anomaly = true
   }
   const total = finiteNonNegative(usage.total_tokens)
@@ -578,6 +611,7 @@ export interface ParsedProviderBody {
 export function parseProviderResponseBody(
   provider: ProviderKind,
   data: unknown,
+  options: { model?: string } = {},
 ): ParsedProviderBody {
   const obj = asObject(data)
   if (!obj) {
@@ -594,12 +628,13 @@ export function parseProviderResponseBody(
       })
     }
     const anomalies: string[] = []
+    const deepseek = isDeepSeek(provider, options.model)
     const choice = asObject(obj.choices[0])
     if (!choice) {
       return {
         content: '',
         toolCalls: [],
-        usage: parseOpenAiUsage(obj.usage),
+        usage: parseOpenAiUsage(obj.usage, { deepseek }),
         finishReason: null,
         emptyResponse: true,
         protocolAnomalies: ['empty_choices'],
@@ -626,7 +661,7 @@ export function parseProviderResponseBody(
     return {
       content,
       toolCalls,
-      usage: parseOpenAiUsage(obj.usage),
+      usage: parseOpenAiUsage(obj.usage, { deepseek }),
       finishReason,
       emptyResponse: content.trim().length === 0 && toolCalls.length === 0,
       protocolAnomalies: anomalies,
@@ -789,7 +824,9 @@ export function createHttpProviderClient(options: HttpProviderClientOptions = {}
             message: 'Provider 响应不是合法 JSON',
           })
         }
-        const parsed = parseProviderResponseBody(request.provider, data)
+        const parsed = parseProviderResponseBody(request.provider, data, {
+          model: request.model,
+        })
         return {
           content: parsed.content,
           toolCalls: parsed.toolCalls,

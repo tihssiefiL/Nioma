@@ -3,7 +3,12 @@
  * 不在配置中保存 API Key（只从环境变量读取，报告不输出）。
  */
 import { isAbsolute, resolve } from 'node:path'
-import { ROUND_2421_SCENARIOS } from '../round24.2.1/scenarios'
+import {
+  DEFAULT_SCENARIO_PACK,
+  SCENARIO_PACK_IDS,
+  scenarioIdsForPack,
+  type ScenarioPackId,
+} from '../round24.3.1/pack'
 import { validateBudgetLimits, validatePriceConfig } from './budget'
 import {
   assertCheckpointBinding,
@@ -66,6 +71,14 @@ export interface RealEvalConfig {
   repeat: number
   /** 费用保证等级（显式声明，不隐式降级）：none / local-upper-bound / provider-verified。 */
   costGuarantee: CostGuaranteeMode
+  /** 场景包：round24.2.1（历史基线，默认）或 round24.3.1（修复后的六个真实评测场景）。 */
+  scenarioPack?: ScenarioPackId
+  /** 每场景单任务最大请求次数覆盖（null/缺省使用场景契约值）。 */
+  maxRequestsPerScenario?: number | null
+  /** 是否启用按场景 A/D 配对预算分配（默认关闭，保持历史行为）。 */
+  pairBudget?: boolean
+  /** A/D 配对顺序策略：ad（默认）、da 或 alternate（按场景交替）。 */
+  pairOrder?: 'ad' | 'da' | 'alternate'
 }
 
 export interface ParsedConfigResult {
@@ -160,14 +173,31 @@ export function parseRealEvalConfig(
     throw new ConfigError(`不支持的 Provider：${provider}`)
   }
   const model = get('model') ?? env.NIOMA_EVAL_MODEL ?? ''
-  const allScenarioIds = ROUND_2421_SCENARIOS.map((scenario) => scenario.id)
+  const scenarioPackRaw = get('scenario-pack') ?? DEFAULT_SCENARIO_PACK
+  if (!SCENARIO_PACK_IDS.includes(scenarioPackRaw as ScenarioPackId)) {
+    throw new ConfigError(
+      `不支持的场景包：${scenarioPackRaw}（允许 ${SCENARIO_PACK_IDS.join(' / ')}）`,
+    )
+  }
+  const scenarioPack = scenarioPackRaw as ScenarioPackId
+  const allScenarioIds = scenarioIdsForPack(scenarioPack)
   const requestedScenarios = parseList(get('scenarios'))
   const scenarios = requestedScenarios.length > 0 ? requestedScenarios : allScenarioIds
   for (const id of scenarios) {
     if (!allScenarioIds.includes(id)) {
-      throw new ConfigError(`未知场景：${id}`)
+      throw new ConfigError(`未知场景：${id}（场景包 ${scenarioPack}）`)
     }
   }
+  const maxRequestsPerScenario =
+    get('max-requests-per-scenario') === undefined
+      ? null
+      : parsePositiveInt('max-requests-per-scenario', get('max-requests-per-scenario'), 200)
+  const pairBudget = has('pair-budget') && get('pair-budget') !== 'false'
+  const pairOrderRaw = get('pair-order') ?? 'ad'
+  if (!['ad', 'da', 'alternate'].includes(pairOrderRaw)) {
+    throw new ConfigError(`不支持的配对顺序：${pairOrderRaw}（允许 ad / da / alternate）`)
+  }
+  const pairOrder = pairOrderRaw as 'ad' | 'da' | 'alternate'
 
   const maxRequests = parsePositiveInt('max-requests', get('max-requests'), 400)
   const maxInputTokens = parsePositiveInt('max-input-tokens', get('max-input-tokens'), 2_000_000)
@@ -355,6 +385,10 @@ export function parseRealEvalConfig(
     runId,
     repeat,
     costGuarantee,
+    scenarioPack,
+    maxRequestsPerScenario,
+    pairBudget,
+    pairOrder,
   }
   try {
     validateBudgetLimits({
@@ -404,8 +438,12 @@ export function safeConfigSummary(config: RealEvalConfig): Record<string, unknow
     modes: config.modes,
     provider: config.provider,
     model: config.model || null,
+    scenarioPack: config.scenarioPack ?? DEFAULT_SCENARIO_PACK,
     scenarioCount: config.scenarios.length,
     scenarios: config.scenarios,
+    maxRequestsPerScenario: config.maxRequestsPerScenario ?? null,
+    pairBudget: config.pairBudget === true,
+    pairOrder: config.pairOrder ?? 'ad',
     limits: {
       maxRequests: config.maxRequests,
       maxInputTokens: config.maxInputTokens,

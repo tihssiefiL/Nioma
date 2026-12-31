@@ -28,6 +28,25 @@ import {
 } from '../../../../apps/desktop/src/main/services/round24-2-1-task-outcome'
 import { ROUND_2421_SCENARIOS, type RoundScenario } from '../round24.2.1/scenarios'
 import { evaluateOfflineModes2421 } from '../round24.2.1/offline-eval'
+import { scenariosForPack } from '../round24.3.1/pack'
+import { isRound2431Scenario, type Scenario2431 } from '../round24.3.1/scenarios'
+import { createScenarioRuntime2431 } from '../round24.3.1/workspace'
+import { validateScenarioOutcome2431 } from '../round24.3.1/validators'
+import {
+  classifyTaskDiagnostics,
+  evidenceCheckIdsForScenario,
+  summarizeOutcomes,
+  type FailureCategory,
+  type OutcomeSummaryInput,
+  type TaskOutcomeKind,
+} from '../round24.3.1/diagnostics'
+import {
+  allocateScenarioPairBudget,
+  orderedModesForPair,
+  type PairOrderPolicy,
+  type PairedBudgetPlan,
+} from '../round24.3.1/budget-plan'
+import { estimateScenarioPlan2431 } from '../round24.3.1/offline-eval'
 import {
   BudgetExceededError,
   BudgetGuard,
@@ -132,9 +151,21 @@ export async function buildDryRunReport(
   config: RealEvalConfig,
   warnings: string[] = [],
 ): Promise<RealEvalReport> {
-  const offline = await evaluateOfflineModes2421(
-    ROUND_2421_SCENARIOS.filter((scenario) => config.scenarios.includes(scenario.id)),
-  )
+  const scenarioPack = config.scenarioPack ?? 'round24.2.1'
+  const packScenarioSource = scenariosForPack(scenarioPack)
+  const offline =
+    scenarioPack === 'round24.3.1'
+      ? null
+      : await evaluateOfflineModes2421(
+          ROUND_2421_SCENARIOS.filter((scenario) => config.scenarios.includes(scenario.id)),
+        )
+  const packEstimates =
+    scenarioPack === 'round24.3.1'
+      ? await estimateScenarioPlan2431(
+          config.scenarios,
+          config.modes as Array<'A' | 'B' | 'C' | 'D'>,
+        )
+      : []
   const modeKeyMap: Record<RealEvalMode, 'A' | 'B_realistic' | 'C_realistic' | 'D_realistic'> = {
     A: 'A',
     B: 'B_realistic',
@@ -144,15 +175,20 @@ export async function buildDryRunReport(
   const plan: Array<Record<string, unknown>> = []
   let estimatedRequests = 0
   let estimatedInputTokens = 0
-  for (const scenario of ROUND_2421_SCENARIOS.filter((item) => config.scenarios.includes(item.id))) {
+  for (const scenario of packScenarioSource.filter((item) => config.scenarios.includes(item.id))) {
     for (const mode of config.modes) {
       const modeKey = modeKeyMap[mode]
       for (let repeatIndex = 0; repeatIndex < config.repeat; repeatIndex += 1) {
-        const row = offline.scenarios.find(
-          (item) => item.scenarioId === scenario.id && item.modeKey === modeKey,
+        const row =
+          offline?.scenarios.find(
+            (item) => item.scenarioId === scenario.id && item.modeKey === modeKey,
+          ) ?? null
+        const estimate = packEstimates.find(
+          (item) => item.scenarioId === scenario.id && item.mode === mode,
         )
-        const requests = row?.modelRequests ?? 1
-        const inputTokens = row?.cumulativeEstimatedTokens ?? 0
+        const requests = row?.modelRequests ?? estimate?.modelRequests ?? 1
+        const inputTokens =
+          row?.cumulativeEstimatedTokens ?? estimate?.cumulativeEstimatedTokens ?? 0
         estimatedRequests += requests
         estimatedInputTokens += inputTokens
         plan.push({
@@ -168,7 +204,7 @@ export async function buildDryRunReport(
       }
     }
   }
-  const isolationProbeScenario = ROUND_2421_SCENARIOS.find((item) =>
+  const isolationProbeScenario = packScenarioSource.find((item) =>
     config.scenarios.includes(item.id),
   )
   let isolationOk = false
@@ -260,6 +296,7 @@ export function configFingerprint(config: RealEvalConfig): string {
         fingerprintVersion: 2,
         provider: config.provider,
         model: config.model,
+        scenarioPack: config.scenarioPack ?? 'round24.2.1',
         modes: config.modes,
         scenarios: config.scenarios,
         repeat: config.repeat,
@@ -443,6 +480,45 @@ interface RequestReportContext {
   attempt: number
 }
 
+interface TaskRuntime {
+  observedWorkspace: ObservedRun['workspace']
+  execute(name: string, args: Record<string, unknown>): Promise<unknown> | unknown
+  validate(observed: ObservedRun): ReturnType<typeof validateTaskOutcome> & {
+    failedCheckIds?: string[]
+    checkIds?: string[]
+  }
+  cleanup(): void
+}
+
+function createTaskRuntime(scenario: RoundScenario): TaskRuntime {
+  if (isRound2431Scenario(scenario)) {
+    const runtime = createScenarioRuntime2431(scenario.seed)
+    const initialFiles = scenario.seed.files ?? {}
+    return {
+      observedWorkspace: runtime.workspace as unknown as ObservedRun['workspace'],
+      execute: (name, args) => runtime.execute(name, args),
+      validate: (observed) => validateScenarioOutcome2431(scenario.id, observed, { initialFiles }),
+      cleanup: () => runtime.cleanup(),
+    }
+  }
+  const isolated = createIsolatedTaskWorkspace(scenario.fixture.workspace)
+  const executor = createSideEffectFreeToolExecutor(scenario.fixture.workspace)
+  const workspaceHandlers = createWorkspaceToolHandlers(executor.workspace) as unknown as Record<
+    string,
+    (args: Record<string, unknown>) => unknown
+  >
+  return {
+    observedWorkspace: executor.workspace,
+    execute: (name, args) => {
+      const handler = workspaceHandlers[name]
+      if (!handler) throw new Error(`unknown_mock_tool:${name}`)
+      return handler(args)
+    },
+    validate: (observed) => validateTaskOutcome(observed, scenario.fixture.goal),
+    cleanup: () => isolated.cleanup(),
+  }
+}
+
 /** 真实执行路径（测试可注入 providerClient / 本地 Mock HTTP；不访问外部网络）。 */
 export async function runRealEval(
   config: RealEvalConfig,
@@ -544,12 +620,89 @@ export async function runRealEval(
       budgetStopMessage = budget.snapshot().exceededReason
       warnings.push('断点恢复后预算已处于停止/耗尽状态：不再发起新请求')
     }
-    const scenarioSource = options.scenarioSource ?? ROUND_2421_SCENARIOS
+    const scenarioSource = options.scenarioSource ?? scenariosForPack(config.scenarioPack ?? 'round24.2.1')
     const scenarios = scenarioSource.filter((scenario) => config.scenarios.includes(scenario.id))
     const sleep = options.sleep ?? abortableSleep
+    const pairOrderPolicy: PairOrderPolicy = config.pairOrder ?? 'ad'
+    const pairBudgetPlanSummary: Array<Record<string, unknown>> = []
 
-    outer: for (const scenario of scenarios) {
-      for (const mode of config.modes) {
+    outer: for (let scenarioIndex = 0; scenarioIndex < scenarios.length; scenarioIndex += 1) {
+      const scenario = scenarios[scenarioIndex]!
+      const orderedModes = config.pairBudget
+        ? orderedModesForPair(config.modes, pairOrderPolicy, scenarioIndex)
+        : config.modes
+      const baseTaskCap =
+        config.maxRequestsPerScenario ??
+        (isRound2431Scenario(scenario) ? scenario.maxRequestsPerTask : 8)
+      let pairAllocationCap: number | null = null
+      if (config.pairBudget) {
+        const snapshot = budget.snapshot()
+        const remainingRequests = Math.max(
+          0,
+          config.maxRequests - (snapshot.cumulative?.requests ?? snapshot.requests),
+        )
+        const allocation = allocateScenarioPairBudget({
+          remainingRequests,
+          remainingPairs: scenarios.length - scenarioIndex,
+          modesCount: orderedModes.length,
+          repeat: config.repeat,
+          perTaskCap: baseTaskCap,
+          minPerTask: 1,
+        })
+        if (!allocation.ok) {
+          pairBudgetPlanSummary.push({
+            scenarioId: scenario.id,
+            modes: orderedModes,
+            allocation: null,
+            skipReason: allocation.reason,
+            remainingRequests,
+          })
+          for (let repeatIndex = 0; repeatIndex < config.repeat; repeatIndex += 1) {
+            for (const mode of orderedModes) {
+              const key = taskKey(scenario.id, mode, repeatIndex)
+              tasksReport.push({
+                taskKey: key,
+                scenarioId: scenario.id,
+                mode,
+                repeatIndex,
+                executed: false,
+                outcome: 'not_executed',
+                status: 'not_executed',
+                goalAchieved: null,
+                goalStatus: null,
+                passedChecks: 0,
+                totalChecks: 0,
+                failureCheckKinds: [],
+                failureCheckIds: [],
+                failureReason: null,
+                failureCategory: null,
+                failureDetail: allocation.reason,
+                skipReason: allocation.reason,
+                stopReason: 'not_executed',
+                requests: 0,
+                modelTurns: 0,
+                toolCallAttempts: 0,
+              })
+            }
+          }
+          continue
+        }
+        pairAllocationCap = allocation.perTaskCap
+        pairBudgetPlanSummary.push({
+          scenarioId: scenario.id,
+          modes: orderedModes,
+          allocation: {
+            perTaskCap: allocation.perTaskCap,
+            allocatedTotal: allocation.allocatedTotal,
+          },
+          skipReason: null,
+          remainingRequests,
+        })
+      }
+      const taskRequestLimit = config.pairBudget
+        ? Math.max(1, pairAllocationCap ?? baseTaskCap)
+        : config.maxRequestsPerScenario ?? baseTaskCap
+      for (const mode of orderedModes) {
         for (let repeatIndex = 0; repeatIndex < config.repeat; repeatIndex += 1) {
           const key = taskKey(scenario.id, mode, repeatIndex)
           if (config.resume && checkpoint.tasks[key]?.status === 'completed') {
@@ -575,17 +728,12 @@ export async function runRealEval(
             {
               condition: 'realistic_runtime',
               maxDiscoveryCalls: 10,
-              maxRequestsPerTask: 8,
+              maxRequestsPerTask: taskRequestLimit,
             },
           )
-          const isolated = createIsolatedTaskWorkspace(scenario.fixture.workspace)
-          const executor = createSideEffectFreeToolExecutor(scenario.fixture.workspace)
-          const workspaceHandlers = createWorkspaceToolHandlers(executor.workspace) as unknown as Record<
-            string,
-            (args: Record<string, unknown>) => unknown
-          >
+          const runtime = createTaskRuntime(scenario)
           for (const entry of entries) {
-            session.registerHandler(entry.name, (args) => workspaceHandlers[entry.name]!(args))
+            session.registerHandler(entry.name, (args) => runtime.execute(entry.name, args))
           }
           const { system, turnFull } = providerModelForTask(scenario, mode)
           const messages: Array<Record<string, unknown>> = [
@@ -595,6 +743,8 @@ export async function runRealEval(
           let currentPrediction = categoryState.prediction
           const observedCalls: WorkspaceCallRecord[] = []
           const assistantMessages: ObservedRun['assistantMessages'] = []
+          let lastRequestEntry: Record<string, unknown> | null = null
+          let firstRequestActiveToolCount: number | null = null
           const taskFallbackReasons: string[] = []
           let taskRequests = 0
           let taskModelTurns = 0
@@ -640,6 +790,9 @@ export async function runRealEval(
                 break
               }
               if (requestSlot.extraModelRoundTrip) taskExtraRoundTrips += 1
+              if (firstRequestActiveToolCount === null) {
+                firstRequestActiveToolCount = requestSlot.activeToolNames.length
+              }
               taskModelTurns += 1
               const activeTools = requestSlot.activeTools.map(
                 (tool) => JSON.parse(tool.serializedJson) as unknown,
@@ -807,7 +960,7 @@ export async function runRealEval(
                   response.toolCalls.length,
                   protocolAnomalies,
                 )
-                requestsReport.push({
+                const requestEntry: Record<string, unknown> = {
                   ...requestContext(key, scenario.id, mode, repeatIndex, taskModelTurns - 1, attempt),
                   status: 'ok',
                   latencyMs: response.latencyMs,
@@ -833,7 +986,17 @@ export async function runRealEval(
                   emptyResponse: response.emptyResponse === true,
                   protocolAnomalies,
                   toolCallCount: response.toolCalls.length,
-                } satisfies Record<string, unknown>)
+                  requestedToolNames: response.toolCalls.map((call) => call.name),
+                  invalidArgumentCalls: response.toolCalls
+                    .filter((call) => call.invalidArguments === true)
+                    .map((call) => call.name),
+                  activeToolCountAtResponse: session.getActiveTools().length,
+                  toolOutcomes: [] as Array<Record<string, unknown>>,
+                  discoveryAttemptsBeforeResponse: session.getStats().searchAttempts,
+                  fallbackCountBeforeResponse: session.getStats().fallbackCount,
+                } satisfies Record<string, unknown>
+                requestsReport.push(requestEntry)
+                lastRequestEntry = requestEntry
                 break
               }
               if (!response) {
@@ -903,15 +1066,33 @@ export async function runRealEval(
                   tool_call_id: call.id,
                   content: JSON.stringify(result),
                 })
+                const logicalFailure =
+                  result.ok &&
+                  typeof result.result === 'object' &&
+                  result.result !== null &&
+                  (result.result as Record<string, unknown>).ok === false
+                    ? String((result.result as Record<string, unknown>).error ?? 'logical_error')
+                    : null
                 if (call.name !== TOOL_SEARCH_META_NAME) {
                   observedCalls.push({
                     name: call.name,
                     args: call.arguments,
-                    ok: result.ok,
+                    ok: result.ok && logicalFailure === null,
                     ...(result.ok ? { result: result.result } : { error: result.error }),
+                    ...(logicalFailure ? { error: logicalFailure } : {}),
                   })
                 }
-                if (call.name !== TOOL_SEARCH_META_NAME && result.ok) successfulToolCalls += 1
+                if (lastRequestEntry && Array.isArray(lastRequestEntry.toolOutcomes)) {
+                  ;(lastRequestEntry.toolOutcomes as Array<Record<string, unknown>>).push({
+                    name: call.name,
+                    ok: result.ok && logicalFailure === null,
+                    ...(result.ok ? {} : { errorCode: result.error }),
+                    ...(logicalFailure ? { errorCode: logicalFailure } : {}),
+                  })
+                }
+                if (call.name !== TOOL_SEARCH_META_NAME && result.ok && logicalFailure === null) {
+                  successfulToolCalls += 1
+                }
                 const statsAfter = session.getStats()
                 if (statsAfter.fallbackCount > fallbackBefore) {
                   const reason = statsAfter.fallbackReasons[statsAfter.fallbackReasons.length - 1]
@@ -944,25 +1125,54 @@ export async function runRealEval(
             if (!hasFinal) {
               assistantMessages.push({ content: '', claimedCompletion: false })
             }
-            const validation = validateTaskOutcome(
-              {
-                workspace: executor.workspace,
+            let scorerError: string | null = null
+            let validation: ReturnType<typeof validateTaskOutcome> & {
+              failedCheckIds?: string[]
+              checkIds?: string[]
+            }
+            try {
+              validation = runtime.validate({
+                workspace: runtime.observedWorkspace,
                 toolCalls: observedCalls,
                 assistantMessages,
                 stopReason,
-              },
-              scenario.fixture.goal,
-            )
+              })
+            } catch (error) {
+              scorerError = error instanceof Error ? error.message : String(error)
+              validation = {
+                goalId: scenario.id,
+                status: 'failed',
+                goalAchieved: false,
+                totalChecks: 1,
+                passedChecks: 0,
+                checks: [
+                  {
+                    check: { kind: 'scorer_error' } as never,
+                    passed: false,
+                    evidence: scorerError,
+                  },
+                ],
+                failureReasons: [`scorer_error: ${scorerError}`],
+                claimedCompletion: false,
+                falseCompletion: false,
+                partialCompletion: false,
+                failedCheckIds: ['scorer_error'],
+                checkIds: ['scorer_error'],
+              }
+            }
             const failureReasons = validation.checks
               .filter((item) => !item.passed)
               .map((item) => item.check.kind)
+            const failureCheckIds = validation.failedCheckIds ?? failureReasons
             const failureReason =
               taskError ??
-              (taskCancelled
-                ? 'cancelled'
-                : failureReasons.length > 0
-                  ? `goal_unmet:${failureReasons.join(',')}`
-                  : null)
+              (scorerError
+                ? `scorer_error:${scorerError}`
+                : taskCancelled
+                  ? 'cancelled'
+                  : failureCheckIds.length > 0
+                    ? `goal_unmet:${failureCheckIds.join(',')}`
+                    : null)
             const status: 'completed' | 'failed' | 'cancelled' =
               taskCancelled || taskError === 'cancelled'
                 ? 'cancelled'
@@ -970,17 +1180,45 @@ export async function runRealEval(
                   ? 'completed'
                   : 'failed'
             const loadingStats = session.getStats()
+            const taskDiagnostics = classifyTaskDiagnostics({
+              executed: true,
+              goalAchieved: validation.goalAchieved,
+              validationStatus: validation.status,
+              failedCheckIds: failureCheckIds,
+              taskError,
+              taskCancelled,
+              stopReason,
+              budgetStopped: taskError?.startsWith('budget_exceeded') === true,
+              toolCalls: observedCalls.map((call) => ({
+                name: call.name,
+                ok: call.ok,
+                ...(call.error ? { error: call.error } : {}),
+              })),
+              repeatedCallBlocks: loadingStats.repeatedCallBlocks,
+              loopGuardBlocks: loadingStats.loopGuardBlocks,
+              evidenceCheckIds: evidenceCheckIdsForScenario(
+                isRound2431Scenario(scenario) ? scenario : undefined,
+              ),
+              scorerError,
+            })
             const entry: Record<string, unknown> = {
               taskKey: key,
               scenarioId: scenario.id,
               mode,
               repeatIndex,
+              executed: true,
               status,
+              outcome: taskDiagnostics.outcome,
               goalAchieved: validation.goalAchieved,
               goalStatus: validation.status,
               passedChecks: validation.passedChecks,
               totalChecks: validation.totalChecks,
               failureCheckKinds: failureReasons,
+              failureCheckIds,
+              checkIds: validation.checkIds ?? [],
+              failureCategory: taskDiagnostics.failureCategory,
+              failureDetail: taskDiagnostics.failureDetail,
+              toolFailureCount: taskDiagnostics.toolFailureCount,
               stopReason,
               failureReason,
               requests: taskRequests,
@@ -1006,6 +1244,7 @@ export async function runRealEval(
               activeToolCount: session.getActiveTools().length,
               activeToolNames: session.getActiveToolNames(),
               extraModelRoundTrips: taskExtraRoundTrips,
+              firstRequestActiveToolCount,
               categorySwitchCount: loadingStats.categorySwitchCount,
               toolCallAttempts: loadingStats.toolCallCount,
               toolCallSuccesses: loadingStats.toolCallSuccesses,
@@ -1044,7 +1283,7 @@ export async function runRealEval(
             checkpoint.budget = budget.exportState()
             saveCheckpointAtomic(checkpointPath, checkpoint)
           } finally {
-            isolated.cleanup()
+            runtime.cleanup()
           }
           if (cancelled || stoppedByBudget || failedStop) break outer
         }
@@ -1069,6 +1308,89 @@ export async function runRealEval(
         tasksFailed: tasksReport.filter((item) => item.status === 'failed').length,
         tasksCancelled: tasksReport.filter((item) => item.status === 'cancelled').length,
         tasksSkippedByResume: tasksReport.filter((item) => item.skippedByResume === true).length,
+        tasksNotExecuted: tasksReport.filter((item) => item.executed === false).length,
+        outcomeSummary: summarizeOutcomes(
+          tasksReport.map((item) => {
+            const executed = item.executed !== false && item.status !== 'not_executed'
+            return {
+              executed,
+              outcome: executed
+                ? ((item.outcome as TaskOutcomeKind | undefined) ??
+                  ((item.status === 'completed' ? 'success' : 'failed') as TaskOutcomeKind))
+                : ('not_executed' as TaskOutcomeKind),
+              failureCategory: executed
+                ? ((item.failureCategory as FailureCategory | null | undefined) ?? null)
+                : null,
+            }
+          }),
+        ),
+        failureCategoryCounts: summarizeOutcomes(
+          tasksReport.map((item) => {
+            const executed = item.executed !== false && item.status !== 'not_executed'
+            return {
+              executed,
+              outcome: executed
+                ? ((item.outcome as TaskOutcomeKind | undefined) ??
+                  ((item.status === 'completed' ? 'success' : 'failed') as TaskOutcomeKind))
+                : ('not_executed' as TaskOutcomeKind),
+              failureCategory: executed
+                ? ((item.failureCategory as FailureCategory | null | undefined) ?? null)
+                : null,
+            }
+          }),
+        ).failureCategoryCounts,
+        pairBudget: config.pairBudget
+          ? {
+              enabled: true,
+              orderPolicy: pairOrderPolicy,
+              scenarioAllocations: pairBudgetPlanSummary,
+              note: '按场景预留最低完整配对额度分配请求额度；无法支持完整配对的场景整对跳过并标记未执行（不计入失败率）',
+            }
+          : null,
+        pairCompletion: {
+          completePairs: scenarios
+            .map((scenario) => {
+              const pairTasks = tasksReport.filter((item) => item.scenarioId === scenario.id)
+              if (pairTasks.length === 0) return null
+              const allExecuted = pairTasks.every(
+                (item) => item.executed !== false && item.status !== 'not_executed',
+              )
+              if (!allExecuted) return null
+              return {
+                scenarioId: scenario.id,
+                taskKeys: pairTasks.map((item) => item.taskKey),
+                allGoalAchieved: pairTasks.every((item) => item.goalAchieved === true),
+                goalAchievedCount: pairTasks.filter((item) => item.goalAchieved === true).length,
+                taskCount: pairTasks.length,
+              }
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null),
+          incompletePairs: scenarios
+            .map((scenario) => {
+              const pairTasks = tasksReport.filter((item) => item.scenarioId === scenario.id)
+              if (pairTasks.length === 0) return null
+              const allExecuted = pairTasks.every(
+                (item) => item.executed !== false && item.status !== 'not_executed',
+              )
+              if (allExecuted) return null
+              const skipReasons = [
+                ...new Set(
+                  pairTasks
+                    .map((item) => (typeof item.skipReason === 'string' ? item.skipReason : null))
+                    .filter((reason): reason is string => reason !== null),
+                ),
+              ]
+              return {
+                scenarioId: scenario.id,
+                taskKeys: pairTasks.map((item) => item.taskKey),
+                executedCount: pairTasks.filter((item) => item.executed !== false && item.status !== 'not_executed').length,
+                taskCount: pairTasks.length,
+                skipReasons,
+              }
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null),
+          note: '完整配对结果（A/D 均已执行）与全部执行结果分开报告；未完成配对的场景不计入失败率',
+        },
         cancelled,
         stoppedByBudget,
         budgetStopMessage,

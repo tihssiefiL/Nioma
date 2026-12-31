@@ -26,7 +26,7 @@ const CRITICAL_CODES = new Set([
   1375, // Top-level await in non-module
   2300, // Duplicate identifier
 ])
-const OWN_FILE_PATTERN = /scripts\/lib\/agent-eval\/round23\/round23\.9-[^/]+\.ts$/
+const OWN_FILE_PATTERN = /scripts\/lib\/agent-eval\/(?:round23\/round23\.9-[^/]+|round24\.3(?:\.[0-9]+)?\/[^/]+)\.ts$/
 
 const configPath = resolve('scripts/tsconfig.eval.json')
 const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
@@ -70,10 +70,10 @@ function printDiagnostic(label: string, diagnostic: ts.Diagnostic): void {
 }
 
 for (const diagnostic of critical) printDiagnostic('CRITICAL', diagnostic)
-for (const diagnostic of ownFileErrors) printDiagnostic('ROUND23.9', diagnostic)
+for (const diagnostic of ownFileErrors) printDiagnostic('NEW-MODULE', diagnostic)
 
 const checkedFiles = program.getSourceFiles().filter((file) => !file.isDeclarationFile && file.fileName.includes('/scripts/')).length
 console.log(
-  `[typecheck-eval] 已检查真实评测入口及依赖 ${checkedFiles} 个 scripts 文件；关键导入/未解析错误=${critical.length}；Round23.9新增模块错误=${ownFileErrors.length}；历史基线类型错误=${baseline}`,
+  `[typecheck-eval] 已检查真实评测入口及依赖 ${checkedFiles} 个 scripts 文件；关键导入/未解析错误=${critical.length}；Round23.9/Round24.3.x新增模块错误=${ownFileErrors.length}；历史基线类型错误=${baseline}`,
 )
 if (critical.length > 0 || ownFileErrors.length > 0) process.exit(1)

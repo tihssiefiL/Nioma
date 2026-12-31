@@ -24,7 +24,9 @@
     "../scripts/lib/agent-eval/round23/round23.9-multi-agent.ts",
     "../scripts/lib/agent-eval/round23/round23.9-requirement-review.ts",
     "../scripts/lib/agent-eval/round23/round23.9-statistics.ts",
-    "../scripts/lib/agent-eval/round23/round23.9-replay.ts"
+    "../scripts/lib/agent-eval/round23/round23.9-replay.ts",
+    "../scripts/lib/agent-eval/round24.3/**/*.ts",
+    "../scripts/lib/agent-eval/round24.3.1/**/*.ts"
   ],
   "exclude": [
     "../scripts/lib/agent-eval/**/*.test.ts"
