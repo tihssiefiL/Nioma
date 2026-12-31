@@ -139,7 +139,11 @@ export function buildSeatbeltProfile(input: SeatbeltProfileInput): string {
     ')',
     '(deny file-write*)',
     '(allow file-write*',
-    `  (subpath "${escapeSbpl(root)}")`,
+    // 工作区只读：模型代码在运行期不能改写可信测试文件或工作区内容；
+    // 仅允许沙箱内的 home/tmp 与独立的测试结果目录可写。
+    `  (subpath "${escapeSbpl(root)}/home")`,
+    `  (subpath "${escapeSbpl(root)}/tmp")`,
+    `  (subpath "${escapeSbpl(root)}/report")`,
     '  (literal "/dev/null")',
     ')',
     '(deny process-exec*)',
@@ -173,6 +177,8 @@ export function buildBwrapArgs(layout: BwrapLayout): string[] {
   }
   args.push('--ro-bind', dirname(layout.bunPath), dirname(layout.bunPath))
   args.push('--bind', layout.sandboxRoot, layout.sandboxRoot)
+  // 工作区在沙箱根绑定之后覆盖为只读，防止运行期改写可信测试文件。
+  args.push('--ro-bind', layout.workspaceDir, layout.workspaceDir)
   args.push('--chdir', layout.workspaceDir)
   return args
 }

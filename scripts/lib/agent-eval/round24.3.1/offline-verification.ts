@@ -416,6 +416,9 @@ export async function runOfflineTrajectory(options: {
       ...(env ? { env } : {}),
       scenarioSource: [variantScenario as never],
       sleep: async () => undefined,
+      // 离线确定性验收（固定可信轨迹、非真实模型调用）显式允许受限解释器
+      // 回退；真实评测（runRealEval 默认 requireOsSandbox=true）不得退回。
+      requireOsSandbox: false,
     })
     if (server) {
       httpBodiesCount = server.bodies.length

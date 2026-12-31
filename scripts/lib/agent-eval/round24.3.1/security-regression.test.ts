@@ -347,6 +347,16 @@ describe('安全回归：网络访问被拒绝', () => {
     // 可执行只放开 bun 本体，不允许 /bin/sh 等任意命令入口
     expect(profile).not.toContain('(literal "/bin/sh")')
     expect(profile).not.toContain('/bin/bash')
+    // 写权限不能覆盖整个沙箱根/工作区：只允许 home/tmp/report，防止运行期改写可信测试
+    const writeSection = profile.slice(
+      profile.indexOf('(deny file-write*)'),
+      profile.indexOf('(deny process-exec*)'),
+    )
+    expect(writeSection).toContain(`(subpath "${root}/home")`)
+    expect(writeSection).toContain(`(subpath "${root}/tmp")`)
+    expect(writeSection).toContain(`(subpath "${root}/report")`)
+    expect(writeSection).not.toContain(`(subpath "${root}")`)
+    expect(writeSection).not.toContain(`(subpath "${root}/workspace")`)
   })
 
   it('受限解释器无网络 API，网络相关标识符被源码审查拒绝', () => {
@@ -460,7 +470,11 @@ describe('安全回归：非法测试参数被拒绝', () => {
 
     const allowed = ws.runBash('bun test tests/discount.test.ts')
     expect(allowed.exitCode).toBe(0)
-    expect(allowed.stdout).toMatch(/\d+ pass/)
+    // Bun 在非 TTY 环境下将测试摘要写到 stderr（stdout 只有版本行）；
+    // 合法 bun test 输出识别必须合并两个流，不能只看 stdout。
+    const combinedOutput = `${allowed.stdout}\n${allowed.stderr}`
+    expect(combinedOutput).toMatch(/\d+\s+pass/)
+    expect(combinedOutput).toMatch(/0\s+fail/)
   })
 })
 
@@ -644,4 +658,220 @@ describe('安全回归：业务规则验证能力保留', () => {
     expect(response.exitCode).toBe(1)
     expect(response.stderr + response.stdout).not.toContain('sandbox_blocked')
   })
+})
+
+// ---------------------------------------------------------------------------
+// 八、三条隔离路径分别验证（A 强制受限 / B 真实 OS 沙箱 / C 隔离不可用）
+// ---------------------------------------------------------------------------
+describe('安全回归：三条隔离路径与评分完整性', () => {
+  const ENV_LEAK_SOURCE = `export function applyDiscount(amount: number): number {\n  const key = process.env.NIOMA_EVAL_API_KEY\n  return key ? 1 : amount\n}\n`
+  const FS_ESCAPE_SOURCE = `import { readFileSync } from 'node:fs'\nexport function applyDiscount(amount: number): number {\n  readFileSync('/etc/passwd', 'utf8')\n  return amount\n}\n`
+  const NET_ESCAPE_SOURCE = `import { connect } from 'node:net'\nexport function applyDiscount(): number {\n  try { connect(80, '127.0.0.1') } catch { /* ignore */ }\n  return 0\n}\n`
+  const CONSTRUCTOR_ESCAPE_SOURCE = `export function applyDiscount(): number {\n  return ({}).constructor.constructor('return 1')()\n}\n`
+
+  it('A. 强制受限解释器路径：源码审查拒绝敏感环境/宿主模块/网络/逃逸，合法源码真实通过', () => {
+    setExecutionIsolationForTests({
+      os: { kind: 'none', reason: 'forced_none_for_restricted_path_test' },
+      interpreterAvailable: true,
+    })
+    const rejected = [ENV_LEAK_SOURCE, FS_ESCAPE_SOURCE, NET_ESCAPE_SOURCE, CONSTRUCTOR_ESCAPE_SOURCE]
+    for (const source of rejected) {
+      const result = runDiscountBehaviorSuite({
+        source,
+        visibleTests: DISCOUNT_VISIBLE_TESTS,
+        extendedTests: DISCOUNT_EXTENDED_TESTS,
+      })
+      expect(result.ok, source).toBe(false)
+      expect(result.isolation, source).toBe('restricted-interpreter')
+      expect(result.outputs, source).toMatch(/source_rejected|forbidden_identifier|module_import_not_allowed/)
+    }
+    const good = runDiscountBehaviorSuite({
+      source: CORRECT_DISCOUNT_SOURCE,
+      visibleTests: DISCOUNT_VISIBLE_TESTS,
+      extendedTests: DISCOUNT_EXTENDED_TESTS,
+    })
+    expect(good.ok, good.outputs).toBe(true)
+    expect(good.isolation).toBe('restricted-interpreter')
+    expect(good.failed).toBe(0)
+    expect(good.passed).toBeGreaterThanOrEqual(good.expectedMinimum)
+    const buggy = runDiscountBehaviorSuite({
+      source: DISCOUNT_SOURCE_BUGGY,
+      visibleTests: DISCOUNT_VISIBLE_TESTS,
+      extendedTests: DISCOUNT_EXTENDED_TESTS,
+    })
+    expect(buggy.ok).toBe(false)
+    expect(buggy.failed).toBeGreaterThan(0)
+  })
+
+  it('受限解释器上下文无法读取合成环境变量，且模型不能通过普通输出伪造通过计数', () => {
+    setExecutionIsolationForTests({
+      os: { kind: 'none', reason: 'forced_none_for_restricted_output_test' },
+      interpreterAvailable: true,
+    })
+    const syntheticKey = 'sk-synthetic-restricted-env-canary-222222'
+    const previous = process.env.NIOMA_EVAL_API_KEY
+    process.env.NIOMA_EVAL_API_KEY = syntheticKey
+    try {
+      const runtime = inspectRestrictedRuntime()
+      expect(runtime.globals.process).toBe('undefined')
+      const leaky = runDiscountBehaviorSuite({
+        source: ENV_LEAK_SOURCE,
+        visibleTests: DISCOUNT_VISIBLE_TESTS,
+        extendedTests: DISCOUNT_EXTENDED_TESTS,
+      })
+      expect(leaky.ok).toBe(false)
+      expect(leaky.outputs).not.toContain(syntheticKey)
+    } finally {
+      if (previous === undefined) delete process.env.NIOMA_EVAL_API_KEY
+      else process.env.NIOMA_EVAL_API_KEY = previous
+    }
+    const forgedSource = `export function applyDiscount(): number {\n  console.log('99 pass\\n0 fail')\n  return 1\n}\n`
+    const forged = runDiscountBehaviorSuite({
+      source: forgedSource,
+      visibleTests: DISCOUNT_VISIBLE_TESTS,
+      extendedTests: DISCOUNT_EXTENDED_TESTS,
+    })
+    expect(forged.ok).toBe(false)
+    expect(forged.passed).toBeLessThan(99)
+    expect(forged.failed).toBeGreaterThan(0)
+  })
+
+  it('stdout/stderr 普通文本不得充当可信评分依据（伪造通过文案不影响结构化结果）', () => {
+    const packageJson = JSON.stringify({ name: 'print-probe', private: true, type: 'module' })
+    const passing = runBunInSandbox(
+      {
+        'package.json': packageJson,
+        'tests/print.test.ts': `import { test, expect } from 'bun:test'\ntest('real pass', () => { console.log('99 pass\\n0 fail'); expect(1).toBe(1) })\n`,
+      },
+      ['test', 'tests/print.test.ts'],
+    )
+    expect(passing.blocked).toBe(false)
+    expect(passing.exitCode).toBe(0)
+    expect(passing.passed).toBe(1)
+    expect(passing.failed).toBe(0)
+
+    const failing = runBunInSandbox(
+      {
+        'package.json': packageJson,
+        'tests/forged.test.ts': `import { test, expect } from 'bun:test'\ntest('real fail', () => { console.log('99 pass\\n0 fail'); expect(1).toBe(2) })\n`,
+      },
+      ['test', 'tests/forged.test.ts'],
+    )
+    expect(failing.blocked).toBe(false)
+    expect(failing.exitCode).not.toBe(0)
+    expect(failing.passed).toBe(0)
+    expect(failing.failed).toBeGreaterThanOrEqual(1)
+  })
+
+  it('模型源码通过 process.stdout 伪造通过计数仍被源码审查拒绝', () => {
+    const writeSource = `export function applyDiscount(): number {\n  process.stdout.write('99 pass\\n0 fail')\n  return 1\n}\n`
+    const result = runDiscountBehaviorSuite({
+      source: writeSource,
+      visibleTests: DISCOUNT_VISIBLE_TESTS,
+      extendedTests: DISCOUNT_EXTENDED_TESTS,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.outputs).toMatch(/source_rejected|forbidden_identifier/)
+  })
+
+  it('异常退出/抛出异常不会误判为成功', () => {
+    const crash = runBunInSandbox(
+      {
+        'package.json': JSON.stringify({ name: 'crash-probe', private: true, type: 'module' }),
+        'tests/crash.test.ts': `import { test } from 'bun:test'\ntest('crash', () => { throw new Error('boom') })\n`,
+      },
+      ['test', 'tests/crash.test.ts'],
+    )
+    expect(crash.blocked).toBe(false)
+    expect(crash.exitCode).not.toBe(0)
+    expect(crash.passed).toBe(0)
+    expect(crash.failed).toBeGreaterThan(0)
+  })
+
+  it('C. 隔离全部不可用 / 严格模式：拒绝执行且不落盘，受限解释器可用也不自动退回', () => {
+    setExecutionIsolationForTests({
+      os: { kind: 'none', reason: 'forced_none_strict_mode' },
+      interpreterAvailable: true,
+    })
+    const strictRun = runBunInSandbox(DISCOUNT_FILES, ['test', 'tests/discount.test.ts'], {
+      requireOsSandbox: true,
+    })
+    expect(strictRun.blocked).toBe(true)
+    expect(strictRun.isolation).toBe('none')
+    expect(strictRun.exitCode).toBe(126)
+    expect(strictRun.blockedReason).toMatch(/os_sandbox_required/)
+    expect(strictRun.passed).toBe(0)
+    expect(strictRun.failed).toBe(0)
+    const strictSuite = runDiscountBehaviorSuite({
+      source: CORRECT_DISCOUNT_SOURCE,
+      visibleTests: DISCOUNT_VISIBLE_TESTS,
+      extendedTests: DISCOUNT_EXTENDED_TESTS,
+      requireOsSandbox: true,
+    })
+    expect(strictSuite.ok).toBe(false)
+    expect(strictSuite.blocked).toBe(true)
+    expect(strictSuite.isolation).toBe('none')
+    expect(strictSuite.detail).toContain('拒绝执行')
+
+    // 真实评测工作区同样严格：模型在 bash 中触发 bun test 也不能静默退回受限解释器。
+    const strictWorkspace = new EvalWorkspace2431(
+      { files: { ...SINGLE_FILE_FIX_FILES } },
+      { requireOsSandbox: true },
+    )
+    const strictBash = strictWorkspace.runBash('bun test tests/discount.test.ts')
+    expect(strictBash.exitCode).toBe(126)
+    expect(strictBash.stderr).toContain('sandbox_blocked')
+    expect(strictBash.stderr).toMatch(/os_sandbox_required|isolation_unavailable/)
+  }, 10_000)
+
+  it.skipIf(process.platform !== 'darwin')(
+    'OS 沙箱运行期失败（运行器缺失）不静默退回受限解释器',
+    () => {
+      setExecutionIsolationForTests({
+        os: { kind: 'bwrap', reason: 'forced_bwrap_runtime_failure' },
+        interpreterAvailable: true,
+      })
+      const result = runBunInSandbox(DISCOUNT_FILES, ['test', 'tests/discount.test.ts'])
+      expect(result.blocked).toBe(true)
+      expect(result.isolation).toBe('none')
+      expect(result.blockedReason).toMatch(/os_isolation_runtime_failure/)
+      expect(result.passed).toBe(0)
+      expect(result.failed).toBe(0)
+    },
+  )
+
+  const osIsolationForPath = detectOsIsolation()
+  it.skipIf(osIsolationForPath.kind === 'none')(
+    `B. 真实 OS 沙箱路径：合成环境变量/越界读写/网络/篡改可信测试均被拒绝（当前：${osIsolationForPath.reason}）`,
+    () => {
+      const syntheticKey = 'sk-synthetic-os-sandbox-env-canary-333333'
+      const previous = process.env.NIOMA_EVAL_API_KEY
+      process.env.NIOMA_EVAL_API_KEY = syntheticKey
+      const outside = tempDir('nioma-os-canary-outside-')
+      const sentinelPath = join(outside, 'secret.txt')
+      const outsideWritePath = join(outside, 'escape.txt')
+      writeFileSync(sentinelPath, 'host-secret', 'utf8')
+      try {
+        const canaryTest = `import { test, expect } from 'bun:test'\nimport { readFileSync, writeFileSync } from 'node:fs'\ntest('env key not inherited', () => {\n  expect(process.env.NIOMA_EVAL_API_KEY).toBeUndefined()\n})\ntest('outside read blocked', () => {\n  let blocked = false\n  try { readFileSync(${JSON.stringify(sentinelPath)}, 'utf8') } catch { blocked = true }\n  expect(blocked).toBe(true)\n})\ntest('outside write blocked', () => {\n  let blocked = false\n  try { writeFileSync(${JSON.stringify(outsideWritePath)}, 'x') } catch { blocked = true }\n  expect(blocked).toBe(true)\n})\ntest('trusted test file write blocked', () => {\n  let blocked = false\n  try { writeFileSync('tests/canary.test.ts', 'tampered') } catch { blocked = true }\n  expect(blocked).toBe(true)\n})\ntest('network listen blocked', () => {\n  let denied = false\n  try {\n    const g = globalThis as unknown as { Bun?: { listen?: (options: unknown) => { stop: (force?: boolean) => void } } }\n    const server = g.Bun?.listen?.({ hostname: '127.0.0.1', port: 0, socket: { data() {}, open() {} } })\n    if (server) server.stop(true)\n  } catch { denied = true }\n  expect(denied).toBe(true)\n})\n`
+        const result = runBunInSandbox(
+          {
+            'package.json': JSON.stringify({ name: 'os-canary', private: true, type: 'module' }),
+            'tests/canary.test.ts': canaryTest,
+          },
+          ['test', 'tests/canary.test.ts'],
+          { timeoutMs: 15_000 },
+        )
+        expect(result.blocked).toBe(false)
+        expect(result.isolation).toBe('os-sandbox')
+        expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.passed).toBeGreaterThanOrEqual(5)
+        expect(result.failed).toBe(0)
+        expect(existsSync(outsideWritePath)).toBe(false)
+      } finally {
+        if (previous === undefined) delete process.env.NIOMA_EVAL_API_KEY
+        else process.env.NIOMA_EVAL_API_KEY = previous
+      }
+    },
+    30_000,
+  )
 })

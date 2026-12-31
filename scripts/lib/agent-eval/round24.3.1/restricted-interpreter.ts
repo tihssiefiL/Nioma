@@ -19,8 +19,11 @@
  *    模型源码，产出真实 passed/failed 计数（不是字符串匹配）；
  * 5. 资源限制：整体超时（vm timeout）与输出上限（日志截断 + 输出截断）。
  *
- * 注意：该路径不是 OS 级隔离的替代品，只在 OS 隔离不可用时启用，且不提供
- * 任何文件系统/进程/网络入口；模型源码本身也经过严格静态审查。
+ * 安全边界声明：node:vm **不能**作为执行不可信代码的可靠安全边界，本模块也
+ * **不是**真实评测的安全隔离层。它仅用于 OS 沙箱不可用时的离线/受限环境确定性
+ * 行为验证（可信测试常量 + 静态审查 + 无宿主能力上下文），且真实模型评测必须
+ * 显式要求 OS 沙箱（requireOsSandbox），不可用时 fail-closed 拒绝执行，不得自动
+ * 退回本模块。
  */
 import vm from 'node:vm'
 import { createRequire } from 'node:module'
@@ -132,6 +135,7 @@ const FORBIDDEN_IDENTIFIERS = [
   '__proto__',
   '__defineGetter__',
   '__defineSetter__',
+  '__nioma_boot',
 ]
 
 const FORBIDDEN_PATTERN = new RegExp(`\\b(?:${FORBIDDEN_IDENTIFIERS.join('|')})\\b`)
@@ -263,6 +267,55 @@ export function vetUntrustedModuleSource(code: string): SourceVetResult {
   if (match) return { ok: false, reason: `forbidden_identifier:${match[1] ?? match[0]}` }
   if (/\bimport\s*\(/.test(sanitized)) return { ok: false, reason: 'dynamic_import_not_allowed' }
   return { ok: true }
+}
+
+export type UntrustedSourcePrepareResult =
+  | { ok: true; code: string }
+  | { ok: false; kind: 'transpile' | 'vet'; reason: string }
+
+/**
+ * 统一的不受信源码预处理：TypeScript 转 CJS 后做静态审查。
+ * 受限解释器与 OS 沙箱（纵深防御）共用同一套审查标准，避免两条路径
+ * 的安全要求出现漂移。
+ */
+export function prepareUntrustedModuleSource(
+  path: string,
+  source: string,
+): UntrustedSourcePrepareResult {
+  const ts = loadTypeScript()
+  if (!ts) return { ok: false, kind: 'transpile', reason: 'transpiler_unavailable' }
+  let transpiled: string
+  try {
+    const output = ts.transpileModule(source, {
+      fileName: path,
+      reportDiagnostics: true,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        removeComments: true,
+        esModuleInterop: true,
+      },
+    })
+    const errors = (output.diagnostics ?? []).filter(
+      (diagnostic) =>
+        diagnostic.category !== undefined &&
+        ts.DiagnosticCategory?.Error !== undefined &&
+        diagnostic.category === ts.DiagnosticCategory.Error,
+    )
+    if (errors.length > 0) {
+      return { ok: false, kind: 'transpile', reason: `transpile_failed:${path}` }
+    }
+    transpiled = output.outputText
+  } catch (error) {
+    return {
+      ok: false,
+      kind: 'transpile',
+      reason: `transpile_failed:${path}:${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const vet = vetUntrustedModuleSource(transpiled)
+  if (!vet.ok) return { ok: false, kind: 'vet', reason: vet.reason }
+  return { ok: true, code: transpiled }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,36 +656,15 @@ export function runRestrictedTestSuite(
   const prepared: PreparedModule[] = []
   for (const [path, source] of Object.entries(validatedFiles)) {
     if (!isSandboxCodeFile(path)) continue
-    let transpiled: string
-    try {
-      const output = ts.transpileModule(source, {
-        fileName: path,
-        reportDiagnostics: true,
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2022,
-          removeComments: true,
-          esModuleInterop: true,
-        },
-      })
-      const errors = (output.diagnostics ?? []).filter(
-        (diagnostic) => diagnostic.category !== undefined && ts.DiagnosticCategory?.Error !== undefined
-          ? diagnostic.category === ts.DiagnosticCategory.Error
-          : false,
-      )
-      if (errors.length > 0) {
-        return failureResult(started, `transpile_failed:${path}`, maxOutputBytes)
-      }
-      transpiled = output.outputText
-    } catch (error) {
-      return failureResult(
-        started,
-        `transpile_failed:${path}:${error instanceof Error ? error.message : String(error)}`,
-        maxOutputBytes,
-      )
+    const preparedSource = prepareUntrustedModuleSource(path, source)
+    if (!preparedSource.ok) {
+      const reason =
+        preparedSource.kind === 'vet'
+          ? `source_rejected:${path}:${preparedSource.reason}`
+          : preparedSource.reason
+      return failureResult(started, reason, maxOutputBytes)
     }
-    const vet = vetUntrustedModuleSource(transpiled)
-    if (!vet.ok) return failureResult(started, `source_rejected:${path}:${vet.reason}`, maxOutputBytes)
+    const transpiled = preparedSource.code
     const deps: Record<string, string> = {}
     for (const match of transpiled.matchAll(REQUIRE_CALL_PATTERN)) {
       const specifier = match[2]!

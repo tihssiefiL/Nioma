@@ -17,7 +17,15 @@
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -30,7 +38,7 @@ import {
   validateSandboxFileSet,
   type ValidatedFileSet,
 } from './sandbox-policy'
-import { SandboxPathError, writeSandboxFiles } from './sandbox-fs'
+import { SandboxPathError, isInsideRealRoot, writeSandboxFiles } from './sandbox-fs'
 import {
   SANDBOX_EXEC,
   buildBwrapArgs,
@@ -40,7 +48,11 @@ import {
   resolveBwrapBinary,
   type OsIsolationCapability,
 } from './sandbox-isolation'
-import { isRestrictedInterpreterAvailable, runRestrictedTestSuite } from './restricted-interpreter'
+import {
+  isRestrictedInterpreterAvailable,
+  prepareUntrustedModuleSource,
+  runRestrictedTestSuite,
+} from './restricted-interpreter'
 
 export type BehaviorIsolationMode = 'os-sandbox' | 'restricted-interpreter' | 'none'
 
@@ -109,7 +121,9 @@ export interface ResolvedBehaviorIsolation {
   detail: string
 }
 
-export function resolveBehaviorIsolation(): ResolvedBehaviorIsolation {
+export function resolveBehaviorIsolation(
+  options: { requireOsSandbox?: boolean } = {},
+): ResolvedBehaviorIsolation {
   const overrideOs = isolationOverride?.os
   const os =
     overrideOs && overrideOs !== 'auto'
@@ -121,6 +135,18 @@ export function resolveBehaviorIsolation(): ResolvedBehaviorIsolation {
       : isRestrictedInterpreterAvailable()
   if (os.kind !== 'none') {
     return { mode: 'os-sandbox', os, interpreterAvailable, detail: `${os.kind}:${os.reason}` }
+  }
+  if (options.requireOsSandbox) {
+    // 真实评测严格模式：node:vm 不是安全边界，OS 沙箱不可用时必须 fail-closed，
+    // 禁止自动退回受限解释器。
+    return {
+      mode: 'none',
+      os,
+      interpreterAvailable,
+      detail: `os_sandbox_required(os_isolation_unavailable(${os.reason}));restricted_interpreter=${
+        interpreterAvailable ? 'available_but_disallowed' : 'unavailable'
+      }`,
+    }
   }
   if (interpreterAvailable) {
     return {
@@ -160,6 +186,52 @@ export function describeBehaviorIsolation(): {
 // OS 级隔离执行
 // ---------------------------------------------------------------------------
 
+interface JunitSummary {
+  tests: number
+  passed: number
+  failures: number
+  skipped: number
+}
+
+/**
+ * 解析 Bun 的 junit 结构化结果（不是 stdout/stderr 普通文本）。
+ * 只接受 host 生成的结构化报告文件，并校验 testcase 数量与汇总字段一致。
+ */
+function parseJunitReport(xml: string): JunitSummary | null {
+  const rootTag = /<testsuites\b([^>]*)>/i.exec(xml)?.[1]
+  if (!rootTag) return null
+  const readAttr = (name: string): number | null => {
+    const match = new RegExp(`\\b${name}="([0-9]+)"`).exec(rootTag)
+    return match ? Number(match[1]) : null
+  }
+  const tests = readAttr('tests')
+  const failures = readAttr('failures')
+  const skipped = readAttr('skipped') ?? 0
+  if (tests === null || failures === null) return null
+  if (failures > tests || skipped > tests) return null
+  const testcaseCount = (xml.match(/<testcase\b/g) ?? []).length
+  if (testcaseCount !== tests) return null
+  const passed = tests - failures - skipped
+  if (passed < 0) return null
+  return { tests, passed, failures, skipped }
+}
+
+function verifyWorkspaceIntegrity(workspaceDir: string, files: ReadonlyArray<[string, string]>): string | null {
+  for (const [relPath, expected] of files) {
+    try {
+      const target = join(workspaceDir, relPath)
+      const stat = lstatSync(target)
+      if (!stat.isFile()) return relPath
+      const real = realpathSync(target)
+      if (!isInsideRealRoot(workspaceDir, real)) return relPath
+      if (readFileSync(target, 'utf8') !== expected) return relPath
+    } catch {
+      return relPath
+    }
+  }
+  return null
+}
+
 function runInOsSandbox(input: {
   osKind: 'seatbelt' | 'bwrap'
   bunPath: string
@@ -181,7 +253,9 @@ function runInOsSandbox(input: {
     const workspaceDir = join(sandboxRoot, 'workspace')
     const homeDir = join(sandboxRoot, 'home')
     const tmpDir = join(sandboxRoot, 'tmp')
-    for (const dir of [workspaceDir, homeDir, tmpDir]) {
+    const reportDir = join(sandboxRoot, 'report')
+    const reportPath = join(reportDir, 'junit.xml')
+    for (const dir of [workspaceDir, homeDir, tmpDir, reportDir]) {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
     }
     try {
@@ -191,6 +265,12 @@ function runInOsSandbox(input: {
       return blockedResult(`unsafe_workspace_files:${reason}`)
     }
     const env = buildMinimalSandboxEnv(homeDir, tmpDir)
+    const internalArgs = [
+      input.args[0] ?? 'test',
+      '--reporter=junit',
+      `--reporter-outfile=${reportPath}`,
+      ...input.args.slice(1),
+    ]
     let command: string
     let commandArgs: string[]
     if (input.osKind === 'seatbelt') {
@@ -200,7 +280,7 @@ function runInOsSandbox(input: {
         '-p',
         buildSeatbeltProfile({ sandboxRoot, bunPath: input.bunPath }),
         input.bunPath,
-        ...input.args,
+        ...internalArgs,
       ]
     } else {
       const bwrap = resolveBwrapBinary()
@@ -209,7 +289,7 @@ function runInOsSandbox(input: {
       commandArgs = [
         ...buildBwrapArgs({ sandboxRoot, workspaceDir, homeDir, tmpDir, bunPath: input.bunPath }),
         input.bunPath,
-        ...input.args,
+        ...internalArgs,
       ]
     }
     const result = spawnSync(command, commandArgs, {
@@ -226,29 +306,91 @@ function runInOsSandbox(input: {
     }
     const rawStdout = typeof result.stdout === 'string' ? result.stdout : ''
     const rawStderr = typeof result.stderr === 'string' ? result.stderr : ''
-    // 运行时无法应用沙箱（例如宿主禁止嵌套 seatbelt）：交给上层回退，不当作模型失败
+    // 运行期无法应用沙箱（例如宿主禁止嵌套 seatbelt）：阻断执行，不静默回退。
     if (/sandbox_apply/i.test(rawStderr) && (result.status === 71 || result.status === 65)) {
       return blockedResult('os_isolation_runtime_failure:sandbox_apply_failed')
     }
-    const out = truncateOutput(rawStdout, SANDBOX_LIMITS.maxOutputBytes)
-    const err = truncateOutput(rawStderr, SANDBOX_LIMITS.maxOutputBytes)
-    const combined = `${rawStdout}\n${rawStderr}`
-    const passMatch = /(\d+)\s+pass\b/.exec(combined)
-    const failMatch = /(\d+)\s+fail\b/.exec(combined)
     const timedOut =
       spawnCode === 'ETIMEDOUT' || result.signal === 'SIGKILL' || result.signal === 'SIGTERM'
+    const out = truncateOutput(rawStdout, SANDBOX_LIMITS.maxOutputBytes)
+    const isolationDetail = `${input.detail};runner=${input.osKind}`
+
+    const tampered = verifyWorkspaceIntegrity(workspaceDir, input.fileSet.files)
+    if (tampered) {
+      const err = truncateOutput(
+        `workspace_modified_during_execution:${tampered}${
+          rawStderr ? `\n${rawStderr}` : ''
+        }`,
+        SANDBOX_LIMITS.maxOutputBytes,
+      )
+      return {
+        exitCode: 1,
+        stdout: out.text,
+        stderr: err.text,
+        passed: 0,
+        failed: 1,
+        timedOut,
+        durationMs: Date.now() - input.started,
+        isolation: 'os-sandbox',
+        blocked: false,
+        outputTruncated: out.truncated || err.truncated || spawnCode === 'ENOBUFS',
+        isolationDetail,
+      }
+    }
+
+    let report: JunitSummary | null = null
+    let reportProblem = ''
+    try {
+      if (!existsSync(reportPath)) {
+        reportProblem = 'report_missing'
+      } else {
+        const stat = lstatSync(reportPath)
+        const realReport = realpathSync(reportPath)
+        const realReportDir = realpathSync(reportDir)
+        if (!stat.isFile()) reportProblem = 'report_not_regular_file'
+        else if (!isInsideRealRoot(realReportDir, realReport)) reportProblem = 'report_escape'
+        else {
+          report = parseJunitReport(readFileSync(reportPath, 'utf8'))
+          if (!report) reportProblem = 'report_invalid'
+        }
+      }
+    } catch {
+      reportProblem = 'report_unreadable'
+    }
+
+    let exitCode = typeof result.status === 'number' ? result.status : 1
+    if (spawnCode && spawnCode !== 'ETIMEDOUT' && exitCode === 0) exitCode = 1
+    const passed = report ? report.passed : 0
+    let failed = report ? report.failures + report.skipped : 0
+    if (timedOut) failed = Math.max(failed, 1)
+    if (reportProblem && !timedOut) {
+      failed = Math.max(failed, 1)
+      if (exitCode === 0) exitCode = 1
+    }
+    if (!timedOut && report && report.tests === 0) {
+      failed = Math.max(failed, 1)
+      if (exitCode === 0) exitCode = 1
+    }
+    if (!timedOut && exitCode !== 0 && failed === 0) failed = 1
+    if (exitCode === 0 && failed > 0) exitCode = 1
+
+    const stderrBase =
+      reportProblem && !timedOut
+        ? `${rawStderr}${rawStderr ? '\n' : ''}test_result_verification_failed:${reportProblem}`
+        : rawStderr
+    const err = truncateOutput(stderrBase, SANDBOX_LIMITS.maxOutputBytes)
     return {
-      exitCode: typeof result.status === 'number' ? result.status : 1,
+      exitCode,
       stdout: out.text,
       stderr: err.text,
-      passed: passMatch ? Number(passMatch[1]) : 0,
-      failed: failMatch ? Number(failMatch[1]) : 0,
+      passed,
+      failed,
       timedOut,
       durationMs: Date.now() - input.started,
       isolation: 'os-sandbox',
       blocked: false,
       outputTruncated: out.truncated || err.truncated || spawnCode === 'ENOBUFS',
-      isolationDetail: `${input.detail};runner=${input.osKind}`,
+      isolationDetail,
     }
   } finally {
     rmSync(sandboxRoot, { recursive: true, force: true })
@@ -256,7 +398,7 @@ function runInOsSandbox(input: {
 }
 
 // ---------------------------------------------------------------------------
-// 受限解释器执行（OS 隔离不可用时的安全回退）
+// 受限解释器执行（仅显式/离线模式；不是不可信代码的安全边界）
 // ---------------------------------------------------------------------------
 
 function runInRestrictedInterpreter(input: {
@@ -296,19 +438,31 @@ function runInRestrictedInterpreter(input: {
 // 对外入口
 // ---------------------------------------------------------------------------
 
+export interface BehaviorRunOptions {
+  timeoutMs?: number
+  /** 真实评测严格模式：OS 沙箱不可用时必须 fail-closed，禁止退回受限解释器。 */
+  requireOsSandbox?: boolean
+  /** 运行前必须通过同一套源码审查（TypeScript→CJS 后扫描）的不受信源码路径。 */
+  vetSourcePaths?: string[]
+}
+
 /**
  * 在隔离环境中运行 `bun test`（或受限解释器等价物）。
  *
  * - `files` 只允许写入本次隔离沙箱工作区；路径/类型/配额不合规直接拒绝；
  * - `args` 必须是 `['test', ...受控测试文件]`，任何选项/预加载/配置文件都被拒绝；
- * - OS 隔离不可用时使用受限解释器；两者都不可用时安全拒绝执行（blocked=true）。
+ * - OS 隔离可用时走 OS 沙箱（结果只信 junit 结构化报告，不信 stdout/stderr 文本）；
+ * - `requireOsSandbox` 严格模式下 OS 不可用 / 运行期失败均 fail-closed；
+ * - 非严格模式（离线确定性验证/受限环境）才允许显式受限解释器路径；
+ *   两者都不可用时安全拒绝执行（blocked=true）。
  */
 export function runBunInSandbox(
   files: Record<string, string>,
   args: string[],
-  options: { timeoutMs?: number } = {},
+  options: BehaviorRunOptions = {},
 ): BehaviorRunResult {
   const timeoutMs = clampTimeout(options.timeoutMs)
+  const requireOsSandbox = options.requireOsSandbox === true
   const fileCheck = validateSandboxFileSet(files)
   if (!fileCheck.ok) return blockedResult(`unsafe_workspace_files:${fileCheck.reason}`)
   const validated = fileCheck.set
@@ -316,11 +470,56 @@ export function runBunInSandbox(
   const argCheck = validateBunTestArgs(args, filePaths)
   if (!argCheck.ok) return blockedResult(`unsafe_test_arguments:${argCheck.reason}`)
 
-  const isolation = resolveBehaviorIsolation()
+  const isolation = resolveBehaviorIsolation({ requireOsSandbox })
+  if (isolation.mode === 'none') {
+    return blockedResult(
+      `${requireOsSandbox ? 'os_sandbox_required' : 'isolation_unavailable'}:${isolation.detail}`,
+    )
+  }
+
+  // 所有隔离路径执行前都做一致的源码审查（OS 沙箱作为真实边界，审查作为纵深防御）。
+  const started = Date.now()
+  const fileMap = new Map(validated.files)
+  for (const path of options.vetSourcePaths ?? []) {
+    const source = fileMap.get(path)
+    if (source === undefined) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `source_rejected:${path}:source_missing`,
+        passed: 0,
+        failed: 0,
+        timedOut: false,
+        durationMs: Date.now() - started,
+        isolation: isolation.mode,
+        blocked: false,
+        outputTruncated: false,
+        isolationDetail: isolation.detail,
+      }
+    }
+    const prepared = prepareUntrustedModuleSource(path, source)
+    if (!prepared.ok) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `source_rejected:${path}:${prepared.reason}`,
+        passed: 0,
+        failed: 0,
+        timedOut: false,
+        durationMs: Date.now() - started,
+        isolation: isolation.mode,
+        blocked: false,
+        outputTruncated: false,
+        isolationDetail: isolation.detail,
+      }
+    }
+  }
+
   const cacheKey = sha256(
     JSON.stringify({
       policy: SANDBOX_POLICY_VERSION,
       mode: isolation.mode,
+      requireOsSandbox,
       args: argCheck.args,
       files: validated.files,
     }),
@@ -328,45 +527,27 @@ export function runBunInSandbox(
   const cached = resultCache.get(cacheKey)
   if (cached) return { ...cached }
 
-  const started = Date.now()
   let run: BehaviorRunResult
   if (isolation.mode === 'os-sandbox') {
     const bunPath = resolveBunBinary()
-    const osKind = isolation.os.kind as 'seatbelt' | 'bwrap'
-    if (bunPath) {
-      run = runInOsSandbox({
-        osKind,
-        bunPath,
-        fileSet: validated,
-        args: argCheck.args,
-        timeoutMs,
-        started,
-        detail: isolation.detail,
-      })
-      if (run.blocked && (run.blockedReason ?? '').startsWith('os_isolation_runtime_failure')) {
-        const interpreterAvailable = isRestrictedInterpreterAvailable()
-        run = interpreterAvailable
-          ? runInRestrictedInterpreter({
-              fileSet: validated,
-              testFiles: argCheck.testFiles,
-              timeoutMs,
-              started,
-              detail: `${run.blockedReason};fallback_to_restricted_interpreter`,
-            })
-          : blockedResult(`${run.blockedReason};restricted_interpreter=unavailable`)
-      }
-    } else if (isRestrictedInterpreterAvailable()) {
-      run = runInRestrictedInterpreter({
-        fileSet: validated,
-        testFiles: argCheck.testFiles,
-        timeoutMs,
-        started,
-        detail: 'os_isolation_unavailable(bun_binary_missing);fallback_to_restricted_interpreter',
-      })
-    } else {
-      run = blockedResult('os_isolation_unavailable:bun_binary_missing;restricted_interpreter=unavailable')
+    if (!bunPath) {
+      return blockedResult(
+        `os_isolation_runtime_failure:bun_binary_missing;${requireOsSandbox ? 'os_sandbox_required' : 'no_silent_fallback'}`,
+      )
     }
-  } else if (isolation.mode === 'restricted-interpreter') {
+    const osKind = isolation.os.kind as 'seatbelt' | 'bwrap'
+    run = runInOsSandbox({
+      osKind,
+      bunPath,
+      fileSet: validated,
+      args: argCheck.args,
+      timeoutMs,
+      started,
+      detail: isolation.detail,
+    })
+    // 运行期 OS 隔离失败（sandbox_apply/缺失）同样不静默退回无保障路径。
+    if (run.blocked) return run
+  } else {
     run = runInRestrictedInterpreter({
       fileSet: validated,
       testFiles: argCheck.testFiles,
@@ -374,8 +555,6 @@ export function runBunInSandbox(
       started,
       detail: isolation.detail,
     })
-  } else {
-    run = blockedResult(`isolation_unavailable:${isolation.detail}`)
   }
 
   if (!run.blocked) {
@@ -396,6 +575,8 @@ export interface DiscountBehaviorOptions {
   visibleTests: string
   /** 规则派生的边界用例测试文件内容。 */
   extendedTests: string
+  /** 真实评测严格模式：OS 沙箱不可用时拒绝执行（不退回受限解释器）。 */
+  requireOsSandbox?: boolean
 }
 
 export interface DiscountBehaviorResult {
@@ -430,7 +611,10 @@ export function runDiscountBehaviorSuite(options: DiscountBehaviorOptions): Disc
     'tests/discount.test.ts': options.visibleTests,
     'tests/rule-coverage.test.ts': options.extendedTests,
   }
-  const run = runBunInSandbox(files, ['test', 'tests/discount.test.ts', 'tests/rule-coverage.test.ts'])
+  const run = runBunInSandbox(files, ['test', 'tests/discount.test.ts', 'tests/rule-coverage.test.ts'], {
+    ...(options.requireOsSandbox ? { requireOsSandbox: true } : {}),
+    vetSourcePaths: ['src/discount.ts'],
+  })
   const combined = `${run.stdout}\n${run.stderr}`.trim()
   const ok =
     !run.blocked &&

@@ -337,6 +337,12 @@ export interface RunRealOptions {
   /** 测试可注入场景源（生产默认 ROUND_2421_SCENARIOS），不改变默认行为。 */
   scenarioSource?: RoundScenario[]
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /**
+   * 真实评测要求 OS 沙箱可用（不可用时拒绝涉及不可信代码执行的任务，禁止退回
+   * node:vm 受限解释器）。未显式指定时：真实 Provider 路径为 true，注入 Mock
+   * Provider 的离线确定性验收路径为 false（仅用于可信固定轨迹的离线验证）。
+   */
+  requireOsSandbox?: boolean
 }
 
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -490,14 +496,18 @@ interface TaskRuntime {
   cleanup(): void
 }
 
-function createTaskRuntime(scenario: RoundScenario): TaskRuntime {
+function createTaskRuntime(scenario: RoundScenario, options: { requireOsSandbox?: boolean } = {}): TaskRuntime {
   if (isRound2431Scenario(scenario)) {
-    const runtime = createScenarioRuntime2431(scenario.seed)
+    const runtime = createScenarioRuntime2431(scenario.seed, { requireOsSandbox: options.requireOsSandbox === true })
     const initialFiles = scenario.seed.files ?? {}
     return {
       observedWorkspace: runtime.workspace as unknown as ObservedRun['workspace'],
       execute: (name, args) => runtime.execute(name, args),
-      validate: (observed) => validateScenarioOutcome2431(scenario.id, observed, { initialFiles }),
+      validate: (observed) =>
+        validateScenarioOutcome2431(scenario.id, observed, {
+          initialFiles,
+          ...(options.requireOsSandbox ? { requireOsSandbox: true } : {}),
+        }),
       cleanup: () => runtime.cleanup(),
     }
   }
@@ -556,6 +566,9 @@ export async function runRealEval(
     costGuarantee: config.costGuarantee,
   })
   const providerClient = options.providerClient ?? createHttpProviderClient()
+  // 真实评测默认严格：OS 沙箱不可用时拒绝执行不可信模型代码；离线确定性验收
+  // 辅助器（offline-verification）会显式传 false 仅用于可信固定轨迹。
+  const requireOsSandbox = options.requireOsSandbox ?? true
   const fingerprint = configFingerprint(config)
   const budgetFp = budgetFingerprint(config)
   const meta: CheckpointMeta = {
@@ -731,7 +744,7 @@ export async function runRealEval(
               maxRequestsPerTask: taskRequestLimit,
             },
           )
-          const runtime = createTaskRuntime(scenario)
+          const runtime = createTaskRuntime(scenario, { requireOsSandbox })
           for (const entry of entries) {
             session.registerHandler(entry.name, (args) => runtime.execute(entry.name, args))
           }

@@ -235,6 +235,7 @@ function validateSingleFileFix(observed: ObservedRun, context: ValidatorContext)
       source,
       visibleTests: DISCOUNT_VISIBLE_TESTS,
       extendedTests: DISCOUNT_EXTENDED_TESTS,
+      ...(context.requireOsSandbox ? { requireOsSandbox: true } : {}),
     })
     checks.push(check('behavior_tests_pass', behavior.ok, behavior.detail))
   } else {
@@ -586,6 +587,8 @@ function validateMultiAgent(observed: ObservedRun): Validation2431 {
 // ---------------------------------------------------------------------------
 export interface ValidatorContext {
   initialFiles?: Record<string, string>
+  /** 真实评测严格模式：单文件修复的行为测试必须走 OS 沙箱，不可用时拒绝执行。 */
+  requireOsSandbox?: boolean
 }
 
 export function validateScenarioOutcome2431(

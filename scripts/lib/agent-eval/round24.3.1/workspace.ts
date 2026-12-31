@@ -104,9 +104,14 @@ export class EvalWorkspace2431 {
   readonly presentations: Array<{ items: unknown }> = []
   readonly memory: string[] = []
   readonly todos: Record<string, boolean>
+  readonly requireOsSandbox: boolean
   git: { branch: string; commits: Array<{ hash: string; message: string }>; status: string[]; head: string }
 
-  constructor(seed: ScenarioWorkspaceSeed2431 = {}) {
+  constructor(
+    seed: ScenarioWorkspaceSeed2431 = {},
+    options: { requireOsSandbox?: boolean } = {},
+  ) {
+    this.requireOsSandbox = options.requireOsSandbox === true
     this.files = { ...(seed.files ?? {}) }
     this.initialFiles = { ...(seed.files ?? {}) }
     this.mcpData = JSON.parse(JSON.stringify(seed.mcp ?? {})) as Record<string, Array<Record<string, unknown>>>
@@ -392,7 +397,10 @@ export class EvalWorkspace2431 {
       if (!argCheck.ok) {
         return { stdout: '', stderr: `unsafe_test_arguments: ${argCheck.reason}`, exitCode: 2 }
       }
-      const run = runBunInSandbox(files, argCheck.args, { timeoutMs: SANDBOX_LIMITS.defaultTimeoutMs })
+      const run = runBunInSandbox(files, argCheck.args, {
+        timeoutMs: SANDBOX_LIMITS.defaultTimeoutMs,
+        ...(this.requireOsSandbox ? { requireOsSandbox: true } : {}),
+      })
       if (run.blocked) {
         return {
           stdout: '',
@@ -618,8 +626,11 @@ export interface ScenarioRuntime2431 {
 }
 
 /** 为 24.3.1 场景构造有状态工作区与工具执行器（不读 plannedCalls）。 */
-export function createScenarioRuntime2431(seed: ScenarioWorkspaceSeed2431): ScenarioRuntime2431 {
-  const workspace = new EvalWorkspace2431(seed)
+export function createScenarioRuntime2431(
+  seed: ScenarioWorkspaceSeed2431,
+  options: { requireOsSandbox?: boolean } = {},
+): ScenarioRuntime2431 {
+  const workspace = new EvalWorkspace2431(seed, options)
   const dispatch = (name: string, args: Record<string, unknown>): unknown => {
     if (!isRecord(args)) return { ok: false, error: 'invalid_arguments', detail: '参数必须是对象' }
     const schemaError = validateMockToolArgs(name, args)

@@ -9,7 +9,7 @@
  */
 
 /** 策略版本写进结果缓存 key：策略变化后旧缓存自动失效。 */
-export const SANDBOX_POLICY_VERSION = 'round24.3.1.1-sandbox-v1'
+export const SANDBOX_POLICY_VERSION = 'round24.3.1.1-sandbox-v2'
 
 export const SANDBOX_LIMITS = {
   maxFiles: 64,
