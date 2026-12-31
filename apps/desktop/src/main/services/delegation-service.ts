@@ -151,6 +151,8 @@ interface ChildRun {
   blockedReason?: string
   recentKey?: string
   launchArgs?: ChildLaunchArgs
+  /** 只读任务的入口版本基线；派发前必须完成读取，避免基线晚于任务执行或文件变更。 */
+  versionPending?: Promise<FileVersionSnapshot>
 }
 
 interface ChildLaunchArgs {
@@ -894,6 +896,7 @@ export class DelegationService {
     }
     const readOnly = roleConfig.writeScope === 'readonly'
     const versionPending = this.versionBaseline(task, readOnly, args.projectRoot)
+    if (versionPending) child.versionPending = versionPending
     this.recordRecent(child.recentKey!, {
       status: 'queued',
       childSessionId: childId,
@@ -961,6 +964,15 @@ export class DelegationService {
         // 排队期间被取消/超时：释放刚拿到的槽位，绝不重新启动。
         this.governor.release(child.childSessionId)
         return
+      }
+      // 只读任务的入口版本基线必须在任务真正执行前完成，否则极快完成的任务
+      // 可能让异步基线读取落到完成后的文件状态，错误判定为“文件未变化”。
+      if (child.versionPending) {
+        await child.versionPending.catch(() => undefined)
+        if (child.status !== 'queued') {
+          this.governor.release(child.childSessionId)
+          return
+        }
       }
       child.status = 'starting'
       child.startedAt = this.now()

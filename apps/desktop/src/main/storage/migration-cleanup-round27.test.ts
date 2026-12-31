@@ -18,7 +18,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   cleanupLegacyPlaintext,
@@ -524,7 +524,7 @@ describe('round27 transaction-owned cleanup and rollback (C1–C20)', () => {
     const modulePath = fileURLToPath(new URL('./experiment-migration.ts', import.meta.url))
     const child = runChildScript({
       source:
-        `import { cleanupLegacyPlaintext } from ${JSON.stringify(modulePath)}\n` +
+        `import { cleanupLegacyPlaintext } from ${JSON.stringify(pathToFileURL(modulePath).href)}\n` +
         `export async function run() {\n` +
         `  let n = 0\n` +
         `  cleanupLegacyPlaintext({ configDir: ${JSON.stringify(fx.home)}, confirm: true, testRootKeyHex: ${JSON.stringify(KEY_HEX)}, hooks: { beforeDelete: () => { n += 1; if (n > 2) process.exit(9) } } })\n` +
@@ -550,7 +550,7 @@ describe('round27 transaction-owned cleanup and rollback (C1–C20)', () => {
     const modulePath = fileURLToPath(new URL('./experiment-migration.ts', import.meta.url))
     const child = runChildScript({
       source:
-        `import { rollbackExperimentMigration } from ${JSON.stringify(modulePath)}\n` +
+        `import { rollbackExperimentMigration } from ${JSON.stringify(pathToFileURL(modulePath).href)}\n` +
         `export async function run() {\n` +
         `  let n = 0\n` +
         `  rollbackExperimentMigration({ configDir: ${JSON.stringify(fx.home)}, hooks: { beforeDelete: () => { n += 1; if (n > 1) process.exit(9) } } })\n` +

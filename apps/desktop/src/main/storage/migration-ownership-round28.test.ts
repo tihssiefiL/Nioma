@@ -17,7 +17,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -640,7 +640,7 @@ describe('round28 transaction ownership regression (C21–C40)', () => {
     const crashedRel = `sessions/${fx.sessionId}/events.append.enc`
     const child = runChildScript({
       source:
-        `import { runExperimentMigration } from ${JSON.stringify(modulePath)}\n` +
+        `import { runExperimentMigration } from ${JSON.stringify(pathToFileURL(modulePath).href)}\n` +
         `export async function run() {\n` +
         `  await runExperimentMigration({\n` +
         `    configDir: ${JSON.stringify(fx.home)},\n` +
