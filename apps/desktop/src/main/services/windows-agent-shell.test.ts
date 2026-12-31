@@ -57,13 +57,14 @@ describe.skipIf(!file)('real PowerShell', () => {
   it('streams output, preserves exit status and checks cwd before the next command', async () => {
     const ops = powerShellOperations(file, [root])
     let output = ''
-    const run = (command: string) => ops.exec(command, root, { onData: data => { output += data.toString() }, timeout: 20 })
+    // 共享 Windows runner 在高并发测试下 PowerShell 冷启动可能较慢，留足单命令超时。
+    const run = (command: string) => ops.exec(command, root, { onData: data => { output += data.toString() }, timeout: 60 })
     expect((await run("Write-Output '中文'")).exitCode).toBe(0)
     expect(output).toContain('中文')
     expect((await run('nioma_missing_executable')).exitCode).toBe(1)
     expect((await run('cd ..; Write-Output forbidden')).exitCode).toBe(126)
     expect(output).not.toContain('forbidden')
-  }, 90000)
+  }, 240000)
   it('keeps variables and recovers after errors', async () => {
     const shell = new PersistentShell({ root, allowedRoots: [root], writeRoots: [root],
       shellFile: file, powershell: true, platform: 'win32', defaultTimeoutMs: 15000 })

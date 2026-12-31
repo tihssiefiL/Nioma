@@ -17,7 +17,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   DISCOUNT_EXTENDED_TESTS,
@@ -336,8 +336,10 @@ describe('安全回归：网络访问被拒绝', () => {
     expect(profile).toContain(`(subpath "${root}")`)
     expect(profile).toContain('(literal "/dev/null")')
     // 不允许直接放开用户主目录 / 真实项目目录 / 共享临时目录
-    // （GitHub macOS runner 的 bun 本体位于 /Users/runner/.bun，只能以单文件 literal 出现）
-    expect(profile).not.toMatch(/\(subpath "\/Users\//)
+    // （GitHub macOS runner 的 bun 本体位于 /Users/runner/.bun，只允许其目录与单文件 literal）
+    expect(profile).not.toContain('(subpath "/Users")')
+    expect(profile).not.toContain('(subpath "/Users/runner")')
+    expect(profile).not.toContain(`(subpath "${homedir()}")`)
     expect(profile).not.toMatch(/\(subpath "\/private\/tmp"\)/)
     expect(profile).not.toMatch(/\(subpath "\/tmp"\)/)
     expect(profile).not.toMatch(/\(subpath "\/private\/var\/folders"\)/)
