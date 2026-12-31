@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DelegationTask } from '@nioma/protocol'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
@@ -95,6 +95,11 @@ async function tick(): Promise<void> {
   await settle(0)
 }
 
+// 只读任务会先异步读取入口版本基线，启动时机受磁盘 I/O 影响，不能靠固定 tick 断言。
+async function waitForStarts(h: ReturnType<typeof harness>, count: number): Promise<void> {
+  await vi.waitFor(() => expect(h.starts).toHaveLength(count), { interval: 10, timeout: 5_000 })
+}
+
 function finish(h: ReturnType<typeof harness>, childSessionId: string, status = 'done', text = 'ok') {
   h.service.handleRunFinished({
     runId: `run-${childSessionId}`,
@@ -167,8 +172,7 @@ describe('D4c/D4d/D4g 独立任务并发与只读共享', () => {
       items: tasks,
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(3)
+    await waitForStarts(h, 3)
     expect(h.service.peekBatch('p-c')?.decision).toBe('parallel')
     expect(h.service.concurrencyStats().maxObservedActive).toBe(3)
     for (const start of h.starts) finish(h, start.sessionId)
@@ -206,8 +210,7 @@ describe('D4c/D4d/D4g 独立任务并发与只读共享', () => {
       ],
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(2)
+    await waitForStarts(h, 2)
     for (const start of h.starts) finish(h, start.sessionId)
     await reads
     await tick()
@@ -222,12 +225,10 @@ describe('D4c/D4d/D4g 独立任务并发与只读共享', () => {
       ],
       policy: { writeScope: 'project-write' },
     })
-    await tick()
-    expect(h2.starts).toHaveLength(1)
+    await waitForStarts(h2, 1)
     expect(h2.service.queuedChildCount()).toBe(1)
     finish(h2, h2.starts[0]!.sessionId)
-    await tick()
-    expect(h2.starts).toHaveLength(2)
+    await waitForStarts(h2, 2)
     finish(h2, h2.starts[1]!.sessionId)
     await mixed
   })
@@ -246,19 +247,16 @@ describe('D4e 任务依赖调度', () => {
       ],
       policy: { writeScope: 'project-write' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(1)
+    await waitForStarts(h, 1)
     expect(h.service.peekBatch('p-e')?.children.map((child) => child.status)).toEqual([
       'running',
       'queued',
       'queued',
     ])
     finish(h, h.starts[0]!.sessionId)
-    await tick()
-    expect(h.starts).toHaveLength(2)
+    await waitForStarts(h, 2)
     finish(h, h.starts[1]!.sessionId)
-    await tick()
-    expect(h.starts).toHaveLength(3)
+    await waitForStarts(h, 3)
     finish(h, h.starts[2]!.sessionId)
     const outcomes = await pending
     expect(outcomes.map((item) => item.status)).toEqual(['done', 'done', 'done'])
@@ -279,23 +277,20 @@ describe('D4e 任务依赖调度', () => {
       ],
       policy: { writeScope: 'project-write' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(2)
+    await waitForStarts(h, 2)
     const taskInput = new Map(h.starts.map((start) => [start.input, start.sessionId]))
     const startOf = (marker: string) => [...taskInput.entries()].find(([input]) => input.includes(`【任务】\n${marker}`))?.[1]
     const childA = startOf('A')!
     const childB = startOf('B')!
     finish(h, childA)
-    await tick()
+    await waitForStarts(h, 3)
     // A 完成后 D 启动；C 仍在等 B。
-    expect(h.starts).toHaveLength(3)
     const taskCStarted = h.starts.some((start) => start.input.includes('【任务】\nC 汇合'))
     const taskDStarted = h.starts.some((start) => start.input.includes('【任务】\nD 只等 A'))
     expect(taskDStarted).toBe(true)
     expect(taskCStarted).toBe(false)
     finish(h, childB)
-    await tick()
-    expect(h.starts).toHaveLength(4)
+    await waitForStarts(h, 4)
     finish(h, h.starts[2]!.sessionId)
     finish(h, h.starts[3]!.sessionId)
     const outcomes = await pending
@@ -408,8 +403,7 @@ describe('D4f/D4i/D4j/D4k/D4m 文件冲突与并发行列治理', () => {
       })),
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(4) // 单父可占满全局 4 个子任务槽位（运行时另留 2 个前台槽位）
+    await waitForStarts(h, 4) // 单父可占满全局 4 个子任务槽位（运行时另留 2 个前台槽位）
     const second = h.service.delegateWith({
       sessionId: p2,
       runId: 'run-p2',
@@ -579,8 +573,7 @@ describe('D4n/D4o 重复委派治理与文件版本变化', () => {
       ],
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(1)
+    await waitForStarts(h, 1)
     finish(h, h.starts[0]!.sessionId, 'done', '内容 A')
     const outcomes = await pending
     expect(outcomes).toHaveLength(2)
@@ -600,25 +593,26 @@ describe('D4n/D4o 重复委派治理与文件版本变化', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    await expect(
-      h.service.delegateWith({
-        sessionId: h.parentId,
-        runId: 'r-dup-2',
-        items: [task],
-        policy: { writeScope: 'readonly' },
-      }),
-    ).rejects.toThrow(/DELEGATION_DUPLICATE/)
+    await waitForStarts(h, 1)
+    const expectDuplicate = async (runId: string): Promise<void> => {
+      let duplicateError: unknown
+      try {
+        await h.service.delegateWith({
+          sessionId: h.parentId,
+          runId,
+          items: [task],
+          policy: { writeScope: 'readonly' },
+        })
+      } catch (error) {
+        duplicateError = error
+      }
+      expect(duplicateError).toBeInstanceOf(Error)
+      expect((duplicateError as Error).message).toMatch(/DELEGATION_DUPLICATE/)
+    }
+    await expectDuplicate('r-dup-2')
     finish(h, h.starts[0]!.sessionId, 'done', 'v1')
     await first
-    await expect(
-      h.service.delegateWith({
-        sessionId: h.parentId,
-        runId: 'r-dup-3',
-        items: [task],
-        policy: { writeScope: 'readonly' },
-      }),
-    ).rejects.toThrow(/DELEGATION_DUPLICATE/)
+    await expectDuplicate('r-dup-3')
     // 文件版本变化后允许重新委派
     writeFileSync(join(h.projectRoot, 'src.ts'), 'v2\n')
     const retry = h.service.delegateWith({
@@ -627,8 +621,7 @@ describe('D4n/D4o 重复委派治理与文件版本变化', () => {
       items: [task],
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(2)
+    await waitForStarts(h, 2)
     finish(h, h.starts[1]!.sessionId, 'done', 'v2')
     await expect(retry).resolves.toHaveLength(1)
   })
@@ -669,8 +662,7 @@ describe('D4n/D4o 重复委派治理与文件版本变化', () => {
       items: [{ task: '读取 B 文件', role: 'explore', readPaths: ['b.ts'] }],
       policy: { writeScope: 'readonly' },
     })
-    await tick()
-    expect(h.starts).toHaveLength(4)
+    await waitForStarts(h, 4)
     finish(h, h.starts[2]!.sessionId)
     finish(h, h.starts[3]!.sessionId)
     await Promise.all([a, b])

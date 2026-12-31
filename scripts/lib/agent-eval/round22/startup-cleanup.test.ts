@@ -453,8 +453,8 @@ describe('L7–L11 流中断、取消、超时、验收器异常与报告写入�
   it('L9 任务超时：超时终态、挂起请求被释放、目录清理完整', async () => {
     const result = await runA1({
       skipEvaluation: true,
-      // Windows CI 启动 Electron + utilityProcess 较慢，超时前需留出运行时策略诊断写入时间。
-      terminalTimeoutMs: process.platform === 'win32' ? 8_000 : 1_200,
+      // CI 启动 Electron + utilityProcess 较慢，超时前需留出运行时策略诊断写入时间。
+      terminalTimeoutMs: 8_000,
       maxRequests: 2,
       responderFactory: () => async () => new Promise<MockStep>(() => undefined),
     })

@@ -336,7 +336,8 @@ describe('安全回归：网络访问被拒绝', () => {
     expect(profile).toContain(`(subpath "${root}")`)
     expect(profile).toContain('(literal "/dev/null")')
     // 不允许直接放开用户主目录 / 真实项目目录 / 共享临时目录
-    expect(profile).not.toContain('/Users/')
+    // （GitHub macOS runner 的 bun 本体位于 /Users/runner/.bun，只能以单文件 literal 出现）
+    expect(profile).not.toMatch(/\(subpath "\/Users\//)
     expect(profile).not.toMatch(/\(subpath "\/private\/tmp"\)/)
     expect(profile).not.toMatch(/\(subpath "\/tmp"\)/)
     expect(profile).not.toMatch(/\(subpath "\/private\/var\/folders"\)/)
