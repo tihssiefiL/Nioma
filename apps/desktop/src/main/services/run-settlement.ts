@@ -16,6 +16,7 @@
  * - 有界保留记录，淘汰时优先淘汰已 settled 的最旧记录，绝不淘汰待恢复记录。
  */
 
+import { tracePhase } from './hang-log'
 import type {
   ChangedFile,
   DelegationBatchSummary,
@@ -288,8 +289,12 @@ export class RunSettlementCoordinator {
         continue
       }
       const attempts = (existing?.attempts ?? 0) + 1
+      const started = performance.now()
+      const phase = 'step.' + step.id
+      tracePhase(phase + '.begin', runId, { attempts })
       try {
         step.run()
+        tracePhase(phase + '.end', runId, { ms: performance.now() - started })
         const outcome: SettlementStepOutcome = {
           id: step.id,
           critical: step.critical,
@@ -299,6 +304,7 @@ export class RunSettlementCoordinator {
         if (record) record.steps.set(step.id, outcome)
         stepOutcomes.set(step.id, outcome)
       } catch (error) {
+        tracePhase(phase + '.failed', runId, { ms: performance.now() - started })
         const message = error instanceof Error ? error.message : String(error)
         const outcome: SettlementStepOutcome = {
           id: step.id,

@@ -49,6 +49,7 @@ export default defineConfig({
           index: resolve('src/main/index.ts'),
           'agent-runtime': resolve('src/runtime/agent.ts'),
           'terminal-runtime': resolve('src/runtime/terminal.ts'),
+          'hang-worker': resolve('src/main/services/hang-worker.ts'),
           'backup-task': resolve('src/runtime/backup-task.ts'),
           // P1 搜索索引 worker：独立入口，worker_threads 能直接加载，主线程不碰数据库驱动。
           'search-index-worker': resolve('src/main/services/search-index/worker.ts'),

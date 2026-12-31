@@ -1,3 +1,4 @@
+import { startHangLog, tracePhase } from '../main/services/hang-log'
 import { generalScriptTools } from '../main/services/general-script'
 import {
   createEvalTracedStreamFunction,
@@ -840,8 +841,18 @@ function respond(response: RuntimeResponse): void {
   port?.postMessage(response)
 }
 
+if (process.argv.includes('--nioma-hang-log')) startHangLog(__dirname, 'agent')
+
 function emit(event: RuntimeEvent): void {
+  if (event.type === 'run.finished') {
+    tracePhase('finished.send', event.runId, {
+      steps: event.steps?.length ?? 0, changes: event.changes?.length ?? 0,
+      items: event.deliverables?.length ?? 0, textChars: event.text?.length ?? 0,
+      thinkingChars: event.thinking?.length ?? 0,
+    })
+  }
   port?.postMessage(event)
+  if (event.type === 'run.finished') tracePhase('finished.sent', event.runId)
 }
 
 /** 执行记录增量走独立消息类型，不进 RuntimeEvent、轮询队列或会话日志。 */
@@ -2130,6 +2141,7 @@ async function runAgent(
       } else if (event.type === 'message_end' && event.message.role === 'assistant') {
         const assistant = event.message
         const { stopReason, usage } = assistant
+        if (stopReason === 'stop') tracePhase('model.stop', runId)
         turnBudget.onUsage(
           usage
             ? {
@@ -2483,10 +2495,13 @@ async function runAgent(
       }
     }
     const baseline = turnBaseline
+    tracePhase('prompt.begin', runId)
     await session.prompt(turnParts.full, { images: promptImages })
     // 本轮消息/工具结果写入确认点（checkpoint + fsync + 锚点）必须发生在
     // 报告本轮成功之前；失败则进入 catch 并如实标记 failed，不报告成功。
+    tracePhase('transcript.begin', runId)
     transcript?.flushTurn()
+    tracePhase('transcript.end', runId)
 
     if (active) active.steer = undefined
     const cancelled = runs.get(runId)?.cancelled ?? false
@@ -2501,7 +2516,9 @@ async function runAgent(
     // 不再把 `RUN_FAILED: ...` 这类技术错误塞进助手正文。
     const finalText = dsmlFilter ? tidyStrippedText(stripDsmlBlocks(rawFinalText)) : rawFinalText
     const outcome = classifyRunOutcome(session.messages, baseline, cancelled)
+    tracePhase('diff.begin', runId)
     const changes = collector.finalize()
+    tracePhase('diff.end', runId, { files: changes.length })
     const checks: string[] = []
     let status: typeof outcome.status = interrupted ? 'failed' : outcome.status
     let verificationOutcome: VerificationOutcome = 'not-run'
@@ -2519,6 +2536,7 @@ async function runAgent(
       const bash = effectiveTools.find(tool => tool.name === 'bash')
       active.verification = new AbortController()
       const pendingSteps = new Map<string, ToolStep>()
+      tracePhase('verification.begin', runId)
       const verification = await runAutomaticVerification({
         commands: options.verification ?? [],
         // 本轮运行被取消，或运行控制器已进入取消状态，都意味着用户要求停止。
@@ -2568,11 +2586,13 @@ async function runAgent(
           return { ok: !result.isError, output }
         },
       })
+      tracePhase('verification.end', runId)
       checks.push(...verification.checks)
       verificationOutcome = verification.verification
       if (verification.runStatus) status = verification.runStatus
       if (active.cancelled) status = 'stopped'
     }
+    tracePhase('summary.begin', runId)
     const reasoning = collectThinking(session.messages, baseline, thinkingBuffer)
     piLeafId = sessionManager.getLeafId() ?? undefined
     const finalUsage = turnUsage(session)
@@ -2667,6 +2687,7 @@ async function runAgent(
     })
   } catch (error) {
     const cancelled = runs.get(runId)?.cancelled ?? false
+    tracePhase('run.failed', runId)
     // 异步同步失败可能已记录在 transcript.failure；这里再尝试最后一次提交，
     // 任一失败都必须让本轮报告 failed（即使同时被取消，也不能报告成功）。
     let persistenceFailure: PiTranscriptError | null = transcript?.failure ?? null

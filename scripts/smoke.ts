@@ -975,6 +975,11 @@ try {
 
   if (title !== 'Nioma') throw new Error(`unexpected title: ${title}`)
   if (pong !== 'pong') throw new Error(`unexpected ping result: ${String(pong)}`)
+  // 日志模块可能被打包到 chunks，验证独立入口实际可加载。
+  const hangLog = readFileSync(join(home, 'logs', 'hang', 'main.jsonl'), 'utf8')
+  if (!hangLog.includes('"phase":"start"')) throw new Error('主进程卡死诊断线程未启动')
+  console.log('hang diagnostics: ok')
+
   if (runtime.status !== 'idle') throw new Error(`unexpected runtime state: ${String(runtime.status)}`)
   if (!onboardingGone) throw new Error('onboarding wizard did not finish')
   if (!shortcut.registered || shortcut.accelerator !== 'Alt+Space') {

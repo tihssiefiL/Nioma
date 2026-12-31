@@ -1,3 +1,4 @@
+import { hangLogEnabled, tracePhase } from '../services/hang-log'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { app, MessageChannelMain, utilityProcess } from 'electron'
@@ -87,6 +88,7 @@ export class AgentRuntimeClient {
   private async doStart(): Promise<void> {
     const entry = join(__dirname, 'agent-runtime.js')
     const args = process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : []
+    if (hangLogEnabled()) args.push('--nioma-hang-log')
     const child = utilityProcess.fork(entry, args, { serviceName: 'Nioma Agent Runtime' })
     const { port1, port2 } = new MessageChannelMain()
 
@@ -98,6 +100,7 @@ export class AgentRuntimeClient {
 
     // 只接受当前子进程的退出事件：stop() 后旧 child 的迟到 exit 不得清掉重启后的新进程。
     child.on('exit', (code) => {
+      tracePhase('agent.exit', undefined, { code })
       if (this.child === child) this.handleExit(code)
     })
     child.postMessage({ type: 'bootstrap', bootId: this.bootId }, [port2])

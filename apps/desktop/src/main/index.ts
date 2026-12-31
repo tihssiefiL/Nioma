@@ -1,4 +1,5 @@
 import './bootstrap'
+import { startHangLog, tracePhase } from './services/hang-log'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
@@ -348,6 +349,11 @@ function createWindow(): BrowserWindow {
       sandbox: true,
     },
   })
+  win.on('unresponsive', () => tracePhase('window.unresponsive'))
+  win.on('responsive', () => tracePhase('window.responsive'))
+  win.webContents.on('render-process-gone', (_, details) => {
+    tracePhase('renderer.gone.' + details.reason, undefined, { exitCode: details.exitCode })
+  })
 
   // 侧栏的 HTML 预览用同一套 `nioma-page://`：主窗口的会话也要装 handler，
   // 否则 iframe 里的相对 CSS/JS 全是 404。installPageProtocol 自带去重。
@@ -500,6 +506,7 @@ app.whenReady().then(async () => {
   } else {
     configureAuditLogStorage(null)
     configureTerminalLogStorage(null)
+    startHangLog(__dirname, 'main', app.getVersion())
   }
   const uiPrefsStore = new UiPrefsStore(
     join(configDir, 'ui.json'),
@@ -1933,6 +1940,7 @@ app.whenReady().then(async () => {
     }
   })
   const handleRuntimeEvent = (event: RuntimeEvent): void => {
+    if (event.type === 'run.finished') tracePhase('finished.received', event.runId)
     runProgress.markRuntimeAlive()
     runProgress.observe(event)
     // 终态进入结算状态机：只有首次接收才向渲染层/队列投递；重复或冲突不再重复投递。
@@ -1967,12 +1975,15 @@ app.whenReady().then(async () => {
         if (typeof oldest === 'string') finishedEventsForAutoRecovery.delete(oldest)
       }
       finishedEventsForAutoRecovery.set(event.runId, finishedEvent)
+      tracePhase('settlement.begin', event.runId)
       const finished = runSettlement.handle(finishedEvent)
+      tracePhase('settlement.end.' + finished.status, event.runId)
       // 结算真正完成（含自动/手动/重复终态补偿）时由 settlement.onSettled 统一通知
       // runProgress.markSettled；这里不再自行标记，避免补偿成功却漏同步进度。
       if (finished.notify) {
         runSnapshots.observe(finishedEvent)
         queueEvent(finishedEvent)
+        tracePhase('finished.queued', event.runId)
       }
       return
     }
