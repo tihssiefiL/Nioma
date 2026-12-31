@@ -125,7 +125,8 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         '要回到之前打开过的页面用 page_tabs 切换）。url 与 path 二选一：' +
         'url 支持 http/https，裸域名按 https，localhost:端口按 http（本地 dev server）；' +
         'path 是项目内已授权的 HTML 文件或含 index.html 的目录（走 nioma-page:// token 加载）。' +
-        '打开后先 page_observe 看结构，再决定后续操作。',
+        '用户已给出可访问地址或本地页面入口时直接打开目标页，不要先用 bash/find/read 探索项目来了解站点。' +
+        '打开后先 page_observe / page_find 获取当前代际的元素引用，再决定后续操作。',
       promptSnippet: 'page_open(url | path, viewport?) — 打开页面（新开标签，同地址切过去）',
       parameters: Type.Object({
         url: Type.Optional(Type.String({ description: '页面地址；裸域名按 https，localhost 按 http 打开' })),
@@ -188,7 +189,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       label: '观察页面',
       description:
         '读取当前页面的紧凑结构快照：可交互元素优先（约 2/3 预算），返回 ref + role + name。' +
-        'ref 只在本次代际有效；任何观察、查找或导航都会使旧 ref 失效。' +
+        '打开或跳转页面后先用它获取当前代际的元素 ref；ref 只在本次代际有效，任何观察、查找或导航都会使旧 ref 失效。' +
         '页面无响应时会快速失败，稍后重试即可。',
       promptSnippet: 'page_observe(maxElements?) — 读结构快照（可交互元素优先）',
       parameters: Type.Object({
@@ -259,8 +260,8 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       label: '操作页面',
       description:
         '对当前页面执行一个操作：click / fill / press / hover / scroll / select。' +
-        '优先传 ref（原生输入事件，走完整渲染管线）；ref 失效时改用 selector。' +
-        'fill 是整段替换，不是追加。',
+        '优先传 ref（原生输入事件，走完整渲染管线）；ref 失效时用 page_observe/page_find 重新获取，或改用 selector。' +
+        '页面跳转后旧 ref 失效，需要重新观察。fill 是整段替换，不是追加。',
       promptSnippet: 'page_act(action, ref?, selector?, text?, key?, deltaY?, position?, option?) — 操作页面',
       parameters: Type.Object({
         action: Type.Union(
@@ -336,7 +337,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       description:
         '从当前页面按选择器取内容：text（innerText）、markdown（粗转换，保留标题/列表/代码块）、' +
         'style（getComputedStyle 计算样式，检查前端样式必须用它，截图看不准数值）、box（视口盒模型）。' +
-        '缺省 selector 为 body。',
+        '缺省 selector 为 body。用户要求读取/提取/汇报页面结果时用它取得可验证内容。',
       promptSnippet: 'page_extract(selector?, mode, properties?, maxChars?) — 提取正文/样式/盒模型',
       parameters: Type.Object({
         selector: Type.Optional(Type.String({ description: 'CSS 选择器，缺省 body' })),
@@ -364,7 +365,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       name: 'page_screenshot',
       label: '截取页面',
       description:
-        '截取当前页面视口为 PNG。先用 page_observe 看结构，只有需要确认视觉效果时才截图。' +
+        '截取当前页面视口为 PNG。先用 page_observe 看结构；用户要求截图或需要在操作结果出现后确认视觉效果时截图（结果出现前的截图不能作为结果确认）。' +
         '超过体积上限会报错，此时改用 page_extract。' +
         '截图同时保存到会话生成目录；向用户展示时在回复里提生成文件名即可，不要在 Markdown 里嵌 nioma-media 链接（渲染层不自动加载）。',
       promptSnippet: 'page_screenshot() — 截取当前视口',
@@ -403,7 +404,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       label: '等待条件',
       description:
         '等待页面满足 URL 片段 / 可见文本 / CSS 选择器条件之一，最多 30 秒。' +
-        'SPA 内容异步渲染时先等待再观察，不要轮询截图。',
+        'SPA 内容异步渲染或点击触发异步处理时，先用它等待结果出现（如等待完成文本/目标选择器），不要反复点击同一按钮或轮询截图。',
       promptSnippet: 'page_wait(kind, value, timeoutMs?) — 等待 url/text/selector 条件',
       parameters: Type.Object({
         kind: Type.Union(

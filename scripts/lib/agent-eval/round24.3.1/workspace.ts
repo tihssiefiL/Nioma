@@ -46,6 +46,8 @@ export interface ScenarioWorkspaceSeed2431 {
     docs: MockWebDoc[]
   }
   browserRows?: BrowserDatasetRow[]
+  /** Round 24.3.5：页面权限被拒绝模拟。 */
+  browserOptions?: { permissionDenied?: boolean }
 }
 
 export interface RecordedToolCall {
@@ -151,7 +153,10 @@ export class EvalWorkspace2431 {
     this.delegationFailKeys = new Set(seed.delegation?.failKeys ?? [])
     this.webDocs = seed.web?.docs ? [...seed.web.docs] : []
     const rows = seed.browserRows ?? parseBrowserRows(this.files) ?? BROWSER_EXPORT_ROWS
-    this.browser = new MockBrowserSession({ datasetRows: rows })
+    this.browser = new MockBrowserSession({
+      datasetRows: rows,
+      ...(seed.browserOptions?.permissionDenied ? { permissionDenied: true } : {}),
+    })
     this.todos = {}
     this.git = {
       branch: 'main',

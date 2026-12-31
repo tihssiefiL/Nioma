@@ -131,7 +131,7 @@ export function isVerificationCall(call: Pick<ToolCallObservation, 'name' | 'arg
 }
 
 export interface FinalizationNotice {
-  kind: 'budget_notice' | 'completion_notice' | 'final_directive'
+  kind: 'budget_notice' | 'completion_notice' | 'unfinished_notice' | 'final_directive'
   text: string
 }
 
@@ -192,6 +192,7 @@ export class TaskFinalizationController {
   private forcedFinalRequests = 0
   private completionNoticesInjected = 0
   private budgetNoticesInjected = 0
+  private unfinishedNoticesInjected = 0
   private noticesInjected = 0
   private degradationUsed = false
   private lastPhaseChange: TaskPhase | null = null
@@ -203,13 +204,22 @@ export class TaskFinalizationController {
   }
 
   /** 请求前决策：只读取累计可观察状态与剩余预算，不读取任何评测答案。 */
-  beforeRequest(requestsStarted: number): FinalizationDecision {
+  beforeRequest(
+    requestsStarted: number,
+    input?: {
+      /** 来自可观察进展追踪的用户要求未完成项标签（例如缺少截图/提取）；不包含答案。 */
+      unfinishedRequirements?: string[]
+    },
+  ): FinalizationDecision {
     const remaining = Math.max(0, this.maxRequests - requestsStarted)
     const phaseBefore = this.computeExecutingPhase()
+    const unfinished = (input?.unfinishedRequirements ?? []).filter((item) => item.length > 0)
     const notices: FinalizationNotice[] = []
     let forceFinalReply = false
     let restrictToolCalls = false
     let phase: TaskPhase = phaseBefore
+    // 未完成用户要求时不能进入 ready_to_finalize（不得因部分工具成功而提前催促收尾）。
+    if (unfinished.length > 0 && phase === 'ready_to_finalize') phase = 'verifying'
 
     if (this.policy.enabled && !this.finalReplyProduced) {
       const reserve = this.policy.reserveFinalReplyRequests
@@ -219,7 +229,17 @@ export class TaskFinalizationController {
         forceFinalReply = true
         restrictToolCalls = true
         phase = 'finalizing'
-        notices.push({ kind: 'final_directive', text: this.finalDirective(remaining) })
+        notices.push({ kind: 'final_directive', text: this.finalDirective(remaining, unfinished) })
+      } else if (
+        unfinished.length > 0 &&
+        remaining > reserve &&
+        remaining <= Math.max(this.policy.budgetNoticeLeadRequests + 1, 4) &&
+        this.unfinishedNoticesInjected === 0
+      ) {
+        notices.push({
+          kind: 'unfinished_notice',
+          text: this.unfinishedNotice(remaining, unfinished),
+        })
       } else if (
         remaining > reserve &&
         remaining <= this.policy.budgetNoticeLeadRequests &&
@@ -228,6 +248,7 @@ export class TaskFinalizationController {
         notices.push({ kind: 'budget_notice', text: this.budgetNotice(remaining) })
       } else if (
         phaseBefore === 'ready_to_finalize' &&
+        unfinished.length === 0 &&
         this.completionNoticesInjected < this.policy.maxCompletionNotices
       ) {
         notices.push({ kind: 'completion_notice', text: this.completionNotice() })
@@ -238,6 +259,7 @@ export class TaskFinalizationController {
       !this.finalReplyProduced &&
       remaining > 0 &&
       phaseBefore === 'ready_to_finalize' &&
+      unfinished.length === 0 &&
       this.completionNoticesInjected < this.policy.maxCompletionNotices
     ) {
       notices.push({ kind: 'completion_notice', text: this.completionNotice() })
@@ -253,6 +275,9 @@ export class TaskFinalizationController {
         this.noticesInjected += 1
       } else if (notice.kind === 'completion_notice') {
         this.completionNoticesInjected += 1
+        this.noticesInjected += 1
+      } else if (notice.kind === 'unfinished_notice') {
+        this.unfinishedNoticesInjected += 1
         this.noticesInjected += 1
       } else {
         this.budgetNoticesInjected += 1
@@ -340,6 +365,11 @@ export class TaskFinalizationController {
     return this.finalContent.length
   }
 
+  /** 最终回复正文（仅用于内存内语义分类，不写入报告/诊断）。 */
+  getFinalContent(): string {
+    return this.finalContent
+  }
+
   getLastPhaseChange(): TaskPhase | null {
     return this.lastPhaseChange
   }
@@ -364,18 +394,24 @@ export class TaskFinalizationController {
     taskError: string | null
     cancelled: boolean
     providerError: boolean
+    /** 可观察进展中仍然缺失的用户要求（为空表示未发现缺失）。 */
+    unfinishedRequirements?: string[]
   }): TaskCompletionSummary {
     const unrecoveredFailure = this.toolFailureCount > 0 && this.lastFailureError !== null
+    const unfinished = (input.unfinishedRequirements ?? []).filter((item) => item.length > 0)
     let phase: TaskPhase
     if (input.cancelled || input.taskError === 'cancelled') {
       phase = 'failed'
     } else if (input.providerError || (input.taskError !== null && !input.taskError.startsWith('budget_exceeded'))) {
       phase = this.isBlockingError(input.taskError) ? 'blocked' : 'failed'
     } else if (this.finalReplyProduced) {
-      if (unrecoveredFailure && !this.verificationPassed) phase = 'partial'
+      if (unfinished.length > 0) phase = 'partial'
+      else if (unrecoveredFailure && !this.verificationPassed) phase = 'partial'
       else if (this.mutationSeen && !this.verificationPassed) phase = 'partial'
       else if (this.evidenceSuccessCount === 0 && !this.mutationSeen) phase = 'partial'
       else phase = 'completed'
+    } else if (unfinished.length > 0) {
+      phase = this.evidenceSuccessCount > 0 || this.mutationSeen ? 'partial' : 'blocked'
     } else if (unrecoveredFailure) {
       phase = this.evidenceSuccessCount > 0 || this.mutationSeen ? 'partial' : 'blocked'
     } else if (this.evidenceSuccessCount > 0 || this.mutationSeen) {
@@ -421,12 +457,13 @@ export class TaskFinalizationController {
   private completionNotice(): string {
     return (
       '【完成证据】最近一次验证已经通过，且此后没有新的修改。' +
-      '如果用户目标已全部达成，请直接输出最终答复并引用已有工具结果；' +
-      '只有在确有尚未完成的目标时才继续调用工具，不要重复已经通过的验证。'
+      '只有当用户明确要求的每个步骤都有工具结果支撑时，才可以直接输出最终答复并声称完成；' +
+      '如仍有尚未满足的用户要求或尚未验证的结果，请继续用工具完成，或在预算不足时如实说明未完成部分。' +
+      '不要重复已经通过的验证。'
     )
   }
 
-  private finalDirective(remaining: number): string {
+  private finalDirective(remaining: number, unfinished: string[] = []): string {
     const goal = this.userGoal.replace(/\s+/g, ' ').trim()
     const truncatedGoal = goal.length > 240 ? `${goal.slice(0, 240)}…` : goal
     const status = this.verificationPassed
@@ -436,13 +473,25 @@ export class TaskFinalizationController {
         : this.evidenceSuccessCount > 0
           ? '已经收集到部分工具结果。'
           : '尚未收集到有效工具结果。'
+    const unfinishedLines =
+      unfinished.length > 0
+        ? `\n- 尚缺工具结果支撑的用户要求：${unfinished.join('；')}（属于未完成，不得声称全部完成）`
+        : ''
     return (
       `【收尾阶段】本任务只剩最后 ${remaining} 次模型请求预算，不能再调用工具。` +
       `请基于已经获得的工具结果直接输出最终答复：\n` +
       `- 用户目标：${truncatedGoal}\n` +
-      `- 当前可观察状态：${status}\n` +
+      `- 当前可观察状态：${status}${unfinishedLines}\n` +
       `- 说明已完成的部分及其工具依据；若目标未全部完成，如实列出未完成事项、失败原因与阻塞点；\n` +
       `- 不要编造未执行的验证，也不要把未完成说成已完成。`
+    )
+  }
+
+  private unfinishedNotice(remaining: number, unfinished: string[]): string {
+    return (
+      `【未完成目标】用户要求的以下结果尚缺工具结果：${unfinished.join('；')}。` +
+      `本任务还有 ${remaining} 次模型请求（含本次）；请优先用已激活的页面工具完成这些必要步骤，` +
+      '不要跳过它们或提前声称全部完成；若预算不足请如实说明未完成部分。'
     )
   }
 }

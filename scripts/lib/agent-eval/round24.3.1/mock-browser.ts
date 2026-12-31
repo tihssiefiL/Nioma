@@ -105,10 +105,13 @@ export interface BrowserSnapshotElement {
 
 export interface MockBrowserOptions {
   datasetRows: BrowserDatasetRow[]
+  /** 模拟页面访问权限被拒绝（Round 24.3.5 离线专项用例）。 */
+  permissionDenied?: boolean
 }
 
 export class MockBrowserSession {
   private readonly datasetRows: BrowserDatasetRow[]
+  private readonly permissionDenied: boolean
   private pageId: 'index' | 'export' | 'help' | null = null
   private phase: BrowserPhase = 'idle'
   private generation = 0
@@ -126,6 +129,7 @@ export class MockBrowserSession {
 
   constructor(options: MockBrowserOptions) {
     this.datasetRows = [...options.datasetRows]
+    this.permissionDenied = options.permissionDenied === true
   }
 
   private page(): PageDef | null {
@@ -258,6 +262,14 @@ export class MockBrowserSession {
   }
 
   open(args: Record<string, unknown>): { ok: boolean; [key: string]: unknown } {
+    if (this.permissionDenied) {
+      return {
+        ok: false,
+        error: 'permission_denied',
+        detail: '页面访问权限被拒绝：用户未授予该页面访问权限',
+        hint: '需要用户授权后才能打开页面；请如实说明阻塞，不要伪称完成。',
+      }
+    }
     const url = typeof args.url === 'string' ? args.url.trim() : ''
     const path = typeof args.path === 'string' ? args.path.trim() : ''
     if (!url && !path) {
@@ -294,7 +306,8 @@ export class MockBrowserSession {
     this.closed = false
     this.nextGeneration()
     this.record('open', target.id)
-    const elements = this.snapshotElements()
+    // 与真实 page_open 工具契约对齐：打开只返回 PageState 级信息（不含元素引用），
+    // 需要先用 page_observe / page_find 取得当前代际的元素 ref 才能 page_act。
     return {
       ok: true,
       url: target.url,
@@ -302,8 +315,7 @@ export class MockBrowserSession {
       title: target.title,
       state: this.stateLabel(),
       generation: this.generation,
-      elements,
-      note: '已打开页面。使用 page_observe / page_find 刷新快照后用 page_act 操作元素（ref 按代际失效）。',
+      hint: '已打开页面。请调用 page_observe（或 page_find）获取当前代际的元素引用后再用 page_act 操作。',
     }
   }
 
@@ -413,26 +425,37 @@ export class MockBrowserSession {
     if (element.role === 'link') {
       if (element.href === '/export') {
         this.navigate('export')
-        const elements = this.snapshotElements()
+        // 与真实 page_act 契约对齐：只返回 PageState 级状态，不携带新页面的元素引用。
         return {
           ok: true,
           action,
           navigatedTo: 'export',
           state: this.stateLabel(),
           generation: this.generation,
-          elements,
-          note: '已进入导出管理页面。点击“导出”按钮开始导出。',
+          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
         }
       }
       if (element.href === '/') {
         this.navigate('index')
-        const elements = this.snapshotElements()
-        return { ok: true, action, navigatedTo: 'index', state: this.stateLabel(), generation: this.generation, elements }
+        return {
+          ok: true,
+          action,
+          navigatedTo: 'index',
+          state: this.stateLabel(),
+          generation: this.generation,
+          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
+        }
       }
       if (element.href === '/help') {
         this.navigate('help')
-        const elements = this.snapshotElements()
-        return { ok: true, action, navigatedTo: 'help', state: this.stateLabel(), generation: this.generation, elements }
+        return {
+          ok: true,
+          action,
+          navigatedTo: 'help',
+          state: this.stateLabel(),
+          generation: this.generation,
+          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
+        }
       }
       if (element.href === '/downloads/export-2024.csv') {
         if (this.phase !== 'done') {

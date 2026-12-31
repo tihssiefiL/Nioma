@@ -195,12 +195,24 @@ export const OFFLINE_CASES: OfflineCase[] = [
     mode: 'A',
     turns: [
       { kind: 'calls', calls: [{ name: 'page_open', args: { path: 'site/index.html' } }] },
-      { kind: 'calls', calls: [{ name: 'page_act', args: { action: 'click', ref: '@bad' } }] },
-      { kind: 'calls', calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
+      { kind: 'calls', calls: [{ name: 'page_observe', args: {} }] },
+      {
+        kind: 'calls',
+        calls: [
+          { name: 'page_act', args: { action: 'click', ref: '@bad' } },
+          { name: 'page_act', args: { action: 'click', ref: '@e1' } },
+        ],
+      },
+      { kind: 'calls', calls: [{ name: 'page_observe', args: {} }] },
       { kind: 'calls', calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
       { kind: 'calls', calls: [{ name: 'page_wait', args: { kind: 'text', value: '导出完成' } }] },
-      { kind: 'calls', calls: [{ name: 'page_extract', args: { mode: 'text' } }] },
-      { kind: 'calls', calls: [{ name: 'page_screenshot', args: {} }] },
+      {
+        kind: 'calls',
+        calls: [
+          { name: 'page_extract', args: { mode: 'text' } },
+          { name: 'page_screenshot', args: {} },
+        ],
+      },
       { kind: 'text', content: browserFinal },
     ],
     maxRequests: 8,
@@ -329,15 +341,23 @@ export const OFFLINE_CASES: OfflineCase[] = [
     mode: 'A',
     turns: [
       { kind: 'calls', calls: [{ name: 'page_open', args: { path: 'site/index.html' } }] },
+      { kind: 'calls', calls: [{ name: 'page_observe', args: {} }] },
       { kind: 'calls', calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
+      { kind: 'calls', calls: [{ name: 'page_observe', args: {} }] },
       { kind: 'calls', calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
       { kind: 'calls', calls: [{ name: 'page_wait', args: { kind: 'text', value: '导出完成' } }] },
-      { kind: 'calls', calls: [{ name: 'page_wait', args: { kind: 'text', value: '导出完成' } }] },
-      { kind: 'calls', calls: [{ name: 'page_extract', args: { mode: 'text' } }] },
+      {
+        kind: 'calls',
+        calls: [
+          { name: 'page_wait', args: { kind: 'text', value: '导出完成' } },
+          { name: 'page_wait', args: { kind: 'text', value: '导出完成' } },
+          { name: 'page_extract', args: { mode: 'text' } },
+        ],
+      },
       { kind: 'calls', calls: [{ name: 'page_screenshot', args: {} }] },
       { kind: 'text', content: browserFinal },
     ],
-    maxRequests: 8,
+    maxRequests: 9,
     finalizationPolicy: 'reserve',
     progressGovernor: 'remind',
     expectation: {

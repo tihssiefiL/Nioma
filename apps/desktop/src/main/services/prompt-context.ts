@@ -50,6 +50,12 @@ export interface SystemPreambleOptions {
   profile?: 'default' | 'child'
   /** 本轮实际可见的工具名；用于按可见性裁剪工具说明段（不改变工具本身）。 */
   toolNames?: ReadonlySet<string>
+  /**
+   * Round 24.3.5 实验开关（默认关闭，保持生产默认提示词不变）：
+   * 当调用方判定当前是页面操作任务且具备可访问入口时，注入通用浏览器任务优先执行原则。
+   * 只影响提示词文本，不改变工具集合、权限或审批语义。
+   */
+  browserExecutionPolicy?: boolean
 }
 
 const CHILD_IDENTITY =
@@ -89,6 +95,21 @@ const BROWSER_RULES =
   '- 禁止通过 bash、shell_run 或其他命令调用 macOS 的 open、osascript，或启动 Safari、Google Chrome、Firefox 等外部浏览器来打开网页；这些方式不会把页面显示在 Nioma 的内置浏览器里，也绕过了页面工具。\n' +
   '- 只有用户明确要求用系统默认浏览器或其他外部浏览器打开时才例外；不确定时一律使用内置浏览器 page_open。\n' +
   '</browser-rules>'
+
+/**
+ * Round 24.3.5：通用浏览器任务优先执行原则（实验开关，默认不注入）。
+ *
+ * 只描述「有可访问入口时优先直接用页面工具」的通用原则与合理例外，
+ * 不含任何场景、固定地址、固定调用顺序或隐藏答案。
+ */
+export const BROWSER_TASK_EXECUTION_POLICY =
+  '<browser-task-policy>\n' +
+  '当用户目标是在页面上操作（打开页面、点击/填写、等待异步完成、读取结果、截图等），且已给出可访问入口时：\n' +
+  '- 直接用页面工具打开该入口（有 URL 用 page_open({url})，本地授权 HTML 用 page_open({path})），不要先用 bash/find/grep/read 探测项目结构或站点源码。\n' +
+  '- 之后只依据页面工具返回的可观察状态推进：page_observe/page_find 定位元素，page_act 操作，page_wait 等待异步结果，page_extract 读取结果，page_screenshot 截图。\n' +
+  '- 用户明确要求的每个结果（提取的数据、截图等）都必须有对应工具结果支撑；未完成时如实说明未完成部分。\n' +
+  '例外：用户明确要求排查或修改源码、页面功能需修复后再验证、页面操作依赖本地文件内容、入口不可访问或本地服务未启动、页面工具不可用、未提供入口。混合任务先完成源码修改，再用页面工具验证页面。不得绕过 URL 安全检查、网络限制与授权。\n' +
+  '</browser-task-policy>'
 
 /** Render one context file with a fenced block; dirs already carry a tree. */
 function renderContextFile(file: ContextFile): string {
@@ -316,6 +337,17 @@ export function buildSystemPreambleSections(
   }
   if (!toolsOff && (!child || hasAnyTool(['page_open', 'page_observe', 'page_act']))) {
     sections.push({ category: 'nioma_base', label: '浏览器规则', text: BROWSER_RULES })
+  }
+  if (
+    options?.browserExecutionPolicy === true &&
+    !toolsOff &&
+    hasAnyTool(['page_open', 'page_observe', 'page_act'])
+  ) {
+    sections.push({
+      category: 'nioma_base',
+      label: '浏览器任务执行原则（实验）',
+      text: BROWSER_TASK_EXECUTION_POLICY,
+    })
   }
   if (agentic && planApproval && (!child || hasTool('propose_plan'))) {
     sections.push({ category: 'nioma_base', label: '计划审批规则', text: PLAN_RULES })

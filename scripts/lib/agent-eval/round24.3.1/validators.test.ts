@@ -168,10 +168,13 @@ describe('Round 24.3.1 任务验证器（browser_task 状态机与 Schema 对齐
       (await runtime.execute(name, args)) as unknown as Record<string, unknown>
     const opened = (await run('page_open', { path: 'site/index.html' })) as {
       ok: boolean
-      elements: Array<{ ref: string; name: string }>
     }
     expect(opened.ok).toBe(true)
-    expect(opened.elements.map((item) => item.name)).toContain('导出管理')
+    // 与真实工具契约对齐：page_open 不返回元素引用，需要先 observe。
+    const openedSnapshot = (await run('page_observe', {})) as {
+      elements: Array<{ ref: string; name: string }>
+    }
+    expect(openedSnapshot.elements.map((item) => item.name)).toContain('导出管理')
     const nav = await run('page_act', { action: 'click', ref: '@e1' })
     expect(nav.ok).toBe(true)
     expect(nav.state).toBe('export:idle')

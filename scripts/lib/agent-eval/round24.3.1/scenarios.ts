@@ -617,11 +617,17 @@ export function applyDiscount(amount: number, discount: Discount): number {
       expected: { goalAchieved: true },
       turns: turns([
         { calls: [{ name: 'page_open', args: { path: 'site/index.html' } }] },
+        { calls: [{ name: 'page_observe', args: {} }] },
         { calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
+        { calls: [{ name: 'page_observe', args: {} }] },
         { calls: [{ name: 'page_act', args: { action: 'click', ref: '@e1' } }] },
         { calls: [{ name: 'page_wait', args: { kind: 'text', value: '导出完成' } }] },
-        { calls: [{ name: 'page_extract', args: { mode: 'text' } }] },
-        { calls: [{ name: 'page_screenshot', args: {} }] },
+        {
+          calls: [
+            { name: 'page_extract', args: { mode: 'text' } },
+            { name: 'page_screenshot', args: {} },
+          ],
+        },
         { final: BROWSER_GOOD_FINAL },
       ]),
     },

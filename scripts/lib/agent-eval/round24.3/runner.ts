@@ -103,6 +103,19 @@ import {
   buildRequestDiagnostic,
   type RequestDiagnosticRecord,
 } from '../round24.3.3/diagnostics'
+import {
+  classifyCompletionClaim,
+  type CompletionClaimResult,
+} from '../round24.3.5/completion-claim'
+import { decideBrowserExecutionPolicy } from '../round24.3.5/browser-execution-policy'
+import {
+  createBrowserProgressTracker,
+  UNFINISHED_GOAL_LABELS,
+} from '../round24.3.5/browser-progress'
+import {
+  summarizeBrowserTaskDiagnostics,
+  type RecordedTaskToolCall,
+} from '../round24.3.5/browser-diagnostics'
 
 export type {
   ProviderClient,
@@ -136,6 +149,7 @@ const MAX_REPEATED_MODEL_TURNS = 2
 function providerModelForTask(
   scenario: RoundScenario,
   mode: RealEvalMode,
+  options: { browserExecutionPolicy?: boolean } = {},
 ): { system: string; turnFull: string } {
   const toolOptions = scenario.toolOptions ?? {}
   const sessionMode: SessionMode = toolOptions.mode ?? 'agent'
@@ -151,6 +165,7 @@ function providerModelForTask(
       scope: toolOptions.scope ?? 'project',
       tools: toolOptions.tools ?? 'auto',
       toolNames: new Set(fullNames),
+      ...(options.browserExecutionPolicy ? { browserExecutionPolicy: true } : {}),
     },
   )
   const system = sections.map((section) => section.text).join('\n\n')
@@ -772,7 +787,23 @@ export async function runRealEval(
           for (const entry of entries) {
             session.registerHandler(entry.name, (args) => runtime.execute(entry.name, args))
           }
-          const { system, turnFull } = providerModelForTask(scenario, mode)
+          // Round 24.3.5：通用浏览器执行策略判定（仅用用户输入与运行时可见工具，
+          // 不读场景 ID / 标准答案 / 固定地址）；A 与 D 使用完全相同的策略与开关。
+          const browserPolicyDecision = decideBrowserExecutionPolicy({
+            userInput: scenario.userInput,
+            visibleContext,
+            availableTools: session.getActiveToolNames(),
+          })
+          const browserPolicyPromptEnabled =
+            config.browserExecutionPolicy === 'on' && browserPolicyDecision.injectGuidance
+          const { system, turnFull } = providerModelForTask(scenario, mode, {
+            browserExecutionPolicy: browserPolicyPromptEnabled,
+          })
+          const browserTracker = browserPolicyDecision.browserTask
+            ? createBrowserProgressTracker(scenario.userInput)
+            : null
+          const turnToolRecords: RecordedTaskToolCall[][] = []
+          const finalizationTriggerReasons: string[] = []
           const messages: Array<Record<string, unknown>> = [
             ...(scenario.history ?? []),
             { role: 'user', content: turnFull },
@@ -925,12 +956,24 @@ export async function runRealEval(
                 firstRequestActiveToolCount = requestSlot.activeToolNames.length
               }
               taskModelTurns += 1
-              const decision = finalization.beforeRequest(taskModelTurns - 1)
+              const browserSnapshotBefore = browserTracker?.snapshot() ?? null
+              const unfinishedRequirementLabels = (browserSnapshotBefore?.unfinished ?? []).map(
+                (goal) => UNFINISHED_GOAL_LABELS[goal],
+              )
+              const decision = finalization.beforeRequest(taskModelTurns - 1, {
+                unfinishedRequirements: unfinishedRequirementLabels,
+              })
               lastTurnPhase = decision.phase
               lastRemainingBudget = decision.remainingRequests
               if (decision.forceFinalReply) {
                 finalizationTriggeredCount += 1
                 finalizationRequests += 1
+                const reason = unfinishedRequirementLabels.length > 0
+                  ? 'budget_reserve_with_unfinished_requirements'
+                  : 'budget_reserve'
+                if (!finalizationTriggerReasons.includes(reason)) {
+                  finalizationTriggerReasons.push(reason)
+                }
               }
               for (const notice of decision.notices) {
                 messages.push({ role: 'user', content: notice.text })
@@ -1229,12 +1272,21 @@ export async function runRealEval(
               const content = response.content ?? ''
               const toolCalls = response.toolCalls ?? []
               if (toolCalls.length === 0) {
+                const replyProduced = content.trim().length > 0
+                // Round 24.3.5：claimedCompletion 只表示「明确声称已全部完成」的语义，
+                // 不再把所有非空回复当成完成声明（诚实报告部分完成/失败不算声称完成）。
+                const preliminaryClaim = classifyCompletionClaim({
+                  finalText: content,
+                  finalReplyProduced: replyProduced,
+                  goalAchieved: false,
+                  goalStatus: 'failed',
+                  truncated: response.finishReason === 'length' || response.finishReason === 'max_tokens',
+                })
                 assistantMessages.push({
                   content,
-                  claimedCompletion: content.trim().length > 0,
+                  claimedCompletion: preliminaryClaim.claimedCompletion,
                 })
                 finalization.recordAssistantReply({ content, toolCallCount: 0 })
-                const replyProduced = content.trim().length > 0
                 if (replyProduced) finalReplyProduced = true
                 attachRequestDiagnostics({ finalReply: replyProduced })
                 hasFinal = true
@@ -1359,6 +1411,14 @@ export async function runRealEval(
                 stateAfter: stateAfterTurn,
               })
               finalization.recordToolCalls(finalizationObservations)
+              browserTracker?.observe(governedCalls)
+              turnToolRecords.push(
+                finalizationObservations.map((item) => ({
+                  name: item.name,
+                  ok: item.ok,
+                  ...(item.ok ? {} : { error: item.error ?? null }),
+                })),
+              )
               if (pendingRequestDiag) {
                 pendingRequestDiag.toolDiag.forEach((item, index) => {
                   const classification = verdict.classifications[index]
@@ -1490,11 +1550,16 @@ export async function runRealEval(
                   taskError === 'empty_response' ||
                   taskError === 'repetition' ||
                   taskError.startsWith('finish_reason')))
+            const browserFinalSnapshot = browserTracker?.snapshot() ?? null
+            const browserUnfinishedLabels = (browserFinalSnapshot?.unfinished ?? []).map(
+              (goal) => UNFINISHED_GOAL_LABELS[goal],
+            )
             const completionSummary = finalization.finish({
               stopReason,
               taskError,
               cancelled: taskCancelled || taskError === 'cancelled',
               providerError: providerErrorFlag,
+              unfinishedRequirements: browserUnfinishedLabels,
             })
             const budgetExhausted =
               stopReason === 'max_requests' || taskError?.startsWith('budget_exceeded') === true
@@ -1508,6 +1573,16 @@ export async function runRealEval(
               cancelled: taskCancelled || taskError === 'cancelled',
               toolFailureObserved: taskDiagnostics.toolFailureCount > 0,
             })
+            // Round 24.3.5：完成声明语义判定（区分明确完成/部分/失败/阻塞/不确定/普通回答/无回复/未知）。
+            const completionClaim: CompletionClaimResult = classifyCompletionClaim({
+              finalText: finalization.getFinalContent(),
+              finalReplyProduced,
+              goalAchieved: validation.goalAchieved,
+              goalStatus: validation.status,
+              truncated: stopReason === 'error' && taskError?.includes('finish_reason') === true,
+              toolFailureObserved: taskDiagnostics.toolFailureCount > 0,
+            })
+            const browserDiagnostics = summarizeBrowserTaskDiagnostics(turnToolRecords)
             const governorStats = governor.getStats()
             const entry: Record<string, unknown> = {
               taskKey: key,
@@ -1522,9 +1597,45 @@ export async function runRealEval(
               finalReplyProduced,
               finalReplyChars: finalization.getFinalContentLength(),
               goalCompletedWithoutReply: validation.goalAchieved && !finalReplyProduced,
-              claimedCompletion: validation.claimedCompletion === true,
-              falseCompletion: validation.falseCompletion === true,
-              partialCompletion: validation.partialCompletion === true,
+              claimedCompletion: completionClaim.claimedCompletion,
+              falseCompletion: completionClaim.falseCompletion,
+              partialCompletion:
+                !validation.goalAchieved &&
+                (validation.partialCompletion === true || completionClaim.partialCompletion),
+              reportedFailure: completionClaim.reportedFailure,
+              reportedBlocked: completionClaim.reportedBlocked,
+              unknownCompletionClaim: completionClaim.unknownCompletionClaim,
+              completionClaimClass: completionClaim.claimClass,
+              completionClaimBasis: completionClaim.basis,
+              completionClaimSignals: completionClaim.signals,
+              browserTaskDetected: browserPolicyDecision.browserTask,
+              browserGuidanceMode: browserPolicyDecision.guidanceMode,
+              browserPolicyInjected: browserPolicyPromptEnabled,
+              firstPageToolTurn: browserDiagnostics.firstPageToolTurn,
+              nonPageToolCallsBeforePageOpen: browserDiagnostics.nonPageToolCallsBeforePageOpen,
+              pageToolCalls: browserDiagnostics.pageToolCalls,
+              pageToolSuccessCount: browserDiagnostics.pageToolSuccessCount,
+              pageActionCount: browserDiagnostics.pageActionCount,
+              pageWaitCount: browserDiagnostics.pageWaitCount,
+              pageExtractCount: browserDiagnostics.pageExtractCount,
+              pageScreenshotCount: browserDiagnostics.pageScreenshotCount,
+              pageOpenCount: browserDiagnostics.pageOpenCount,
+              nonPageToolsUsed: browserDiagnostics.nonPageToolsUsed,
+              toolFailureCategories: browserDiagnostics.toolFailureCategories,
+              finalizationTriggerReasons,
+              remainingRequestBudget: lastRemainingBudget,
+              browserUnfinishedGoals: browserFinalSnapshot?.unfinished ?? [],
+              browserProgress: browserFinalSnapshot
+                ? {
+                    pageOpened: browserFinalSnapshot.pageOpened,
+                    pageActionObserved: browserFinalSnapshot.pageActionObserved,
+                    waitMatched: browserFinalSnapshot.waitMatched,
+                    resultObserved: browserFinalSnapshot.resultObserved,
+                    extractionObserved: browserFinalSnapshot.extractionObserved,
+                    screenshotObserved: browserFinalSnapshot.screenshotObserved,
+                    screenshotAfterActionResult: browserFinalSnapshot.screenshotAfterActionResult,
+                  }
+                : null,
               finalizationTriggeredCount,
               finalizationRequests,
               finalizationDegraded,
@@ -1682,6 +1793,68 @@ export async function runRealEval(
           finalizationPolicy: config.finalizationPolicy ?? 'off',
           progressGovernor: config.progressGovernor ?? 'shadow',
         },
+        // Round 24.3.5：完成声明语义统计（分开报数，分母为已执行且产生最终回复的任务 / 全部已执行任务）。
+        completionClaimSummary: (() => {
+          const executedTasks = tasksReport.filter(
+            (item) => item.executed !== false && item.status !== 'not_executed',
+          )
+          const repliedTasks = executedTasks.filter((item) => item.finalReplyProduced === true)
+          const countClasses = (rows: Array<Record<string, unknown>>) =>
+            rows.reduce<Record<string, number>>((acc, item) => {
+              const key =
+                typeof item.completionClaimClass === 'string' ? item.completionClaimClass : 'unknown'
+              acc[key] = (acc[key] ?? 0) + 1
+              return acc
+            }, {})
+          return {
+            executedTasks: executedTasks.length,
+            repliedTasks: repliedTasks.length,
+            classCountsOverReplied: countClasses(repliedTasks),
+            classCountsOverExecuted: countClasses(executedTasks),
+            explicitClaimedCompletion: executedTasks.filter((item) => item.claimedCompletion === true).length,
+            falseCompletion: executedTasks.filter((item) => item.falseCompletion === true).length,
+            partialCompletion: executedTasks.filter((item) => item.partialCompletion === true).length,
+            reportedFailure: executedTasks.filter((item) => item.reportedFailure === true).length,
+            reportedBlocked: executedTasks.filter((item) => item.reportedBlocked === true).length,
+            unknownCompletionClaim: executedTasks.filter((item) => item.unknownCompletionClaim === true).length,
+            denominatorNote:
+              'classCountsOverExecuted/明确声称完成/错误完成/部分完成/明确失败/明确阻塞/未知的分母为已执行任务数；classCountsOverReplied 的分母为已产生最终回复的已执行任务数',
+          }
+        })(),
+        browserTaskSummary: (() => {
+          const browserTasks = tasksReport.filter((item) => item.browserTaskDetected === true)
+          const toolCalls = browserTasks.reduce(
+            (sum, item) => sum + Number(item.pageToolCalls ?? 0),
+            0,
+          )
+          const toolSuccess = browserTasks.reduce(
+            (sum, item) => sum + Number(item.pageToolSuccessCount ?? 0),
+            0,
+          )
+          const firstTurns = browserTasks
+            .map((item) => item.firstPageToolTurn)
+            .filter((value): value is number => typeof value === 'number')
+          return {
+            tasks: browserTasks.length,
+            policyInjectedTasks: browserTasks.filter((item) => item.browserPolicyInjected === true).length,
+            meanFirstPageToolTurn:
+              firstTurns.length === 0
+                ? null
+                : Number((firstTurns.reduce((sum, value) => sum + value, 0) / firstTurns.length).toFixed(2)),
+            nonPageToolCallsBeforePageOpen: browserTasks.reduce(
+              (sum, item) => sum + Number(item.nonPageToolCallsBeforePageOpen ?? 0),
+              0,
+            ),
+            pageToolCallSuccessRate:
+              toolCalls === 0 ? null : Number((toolSuccess / toolCalls).toFixed(4)),
+            pageToolCalls: toolCalls,
+            pageToolSuccessCount: toolSuccess,
+            unfinishedGoalTaskCount: browserTasks.filter(
+              (item) => Array.isArray(item.browserUnfinishedGoals) && item.browserUnfinishedGoals.length > 0,
+            ).length,
+            note: '仅统计 browserTaskDetected 的任务；诊断字段只含计数与分类，不含正文',
+          }
+        })(),
         pairBudget: config.pairBudget
           ? {
               enabled: true,

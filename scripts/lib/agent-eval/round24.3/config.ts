@@ -91,6 +91,11 @@ export interface RealEvalConfig {
    * - off：关闭；shadow（默认）：只记录诊断；remind：额外给出有界提醒（不阻断工具）。
    */
   progressGovernor?: 'off' | 'shadow' | 'remind'
+  /**
+   * Round 24.3.5 实验开关（默认 off，不改变既有行为）：对判定为页面操作且
+   * 给定可访问入口的任务，注入通用浏览器任务优先执行原则（仅提示词，不改权限/工具集）。
+   */
+  browserExecutionPolicy?: 'off' | 'on'
 }
 
 export interface ParsedConfigResult {
@@ -222,6 +227,13 @@ export function parseRealEvalConfig(
     )
   }
   const progressGovernor = progressGovernorRaw as 'off' | 'shadow' | 'remind'
+  const browserPolicyRaw = get('browser-execution-policy') ?? 'off'
+  if (!['off', 'on'].includes(browserPolicyRaw)) {
+    throw new ConfigError(
+      `不支持的浏览器执行策略开关：${browserPolicyRaw}（允许 off / on）`,
+    )
+  }
+  const browserExecutionPolicy = browserPolicyRaw as 'off' | 'on'
 
   const maxRequests = parsePositiveInt('max-requests', get('max-requests'), 400)
   const maxInputTokens = parsePositiveInt('max-input-tokens', get('max-input-tokens'), 2_000_000)
@@ -415,6 +427,7 @@ export function parseRealEvalConfig(
     pairOrder,
     finalizationPolicy,
     progressGovernor,
+    browserExecutionPolicy,
   }
   try {
     validateBudgetLimits({
@@ -472,6 +485,7 @@ export function safeConfigSummary(config: RealEvalConfig): Record<string, unknow
     pairOrder: config.pairOrder ?? 'ad',
     finalizationPolicy: config.finalizationPolicy ?? 'off',
     progressGovernor: config.progressGovernor ?? 'shadow',
+    browserExecutionPolicy: config.browserExecutionPolicy ?? 'off',
     limits: {
       maxRequests: config.maxRequests,
       maxInputTokens: config.maxInputTokens,
