@@ -43,16 +43,18 @@ function sleepMs(ms: number): void {
  * 会瞬时返回 EPERM/EACCES/EBUSY；做有界重试，不能把瞬时占用当成永久权限错误。
  */
 function renameAtomicTarget(tmp: string, path: string): void {
-  const maxAttempts = process.platform === 'win32' ? 30 : 1
+  const maxAttempts = process.platform === 'win32' ? 10 : 1
   for (let attempt = 0; ; attempt += 1) {
     try {
       renameSync(tmp, path)
       return
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      // 只对共享冲突类瞬时错误做短暂重试；不吞掉 EACCES 权限错误，
+      // 否则会掩盖故障注入与真实的权限失败。
+      const transient = code === 'EPERM' || code === 'EBUSY'
       if (attempt + 1 < maxAttempts && transient) {
-        sleepMs(10)
+        sleepMs(5)
         continue
       }
       throw error
