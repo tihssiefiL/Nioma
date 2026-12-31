@@ -179,27 +179,10 @@ function initialGitChangeView(): GitChangeView {
 /**
  * 对话右上角的消息导航。
  *
- * 短对话里导航比内容还长，所以默认要超过 10 条消息才出现；阈值可在外观设置里改。
- * 开关与阈值都只是本地显示偏好，不需要经过主进程，atomWithStorage 足够。
+ * 只保留显示开关，不再按消息数阈值隐藏；开关只是本地显示偏好，
+ * 不需要经过主进程，atomWithStorage 足够。
  */
 export const messageNavEnabledAtom = atomWithStorage<boolean>('nioma.messageNavEnabled', true)
-
-/** 消息数超过它才出现导航（首帧由默认值兜底，不合法值不影响渲染）。 */
-export const DEFAULT_MESSAGE_NAV_MIN_COUNT = 10
-
-/** 阈值上限：再大的对话已经很难靠列表找，改由搜索承担。 */
-export const MAX_MESSAGE_NAV_MIN_COUNT = 200
-
-export const messageNavMinCountAtom = atomWithStorage<number>(
-  'nioma.messageNavMinCount',
-  DEFAULT_MESSAGE_NAV_MIN_COUNT,
-)
-
-/** 存进 localStorage 的值可能来自旧版本或被改坏：夹到合法区间，别让导航默默消失。 */
-export function clampMessageNavMinCount(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_MESSAGE_NAV_MIN_COUNT
-  return Math.min(Math.max(Math.round(value), 0), MAX_MESSAGE_NAV_MIN_COUNT)
-}
 
 /** 右侧栏默认宽度（px）；也是双击分隔条时的复位值。 */
 export const DEFAULT_SIDE_PANEL_WIDTH = 360

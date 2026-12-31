@@ -6,8 +6,6 @@ export interface MessageNavProps {
   messages: ChatMessage[]
   /** 关掉后整个入口不渲染；由设置里的开关决定。 */
   enabled: boolean
-  /** 消息数超过它才出现：短对话里列表比内容还长。 */
-  minCount: number
   /** 点某一条：由对话视图负责滚动与高亮。 */
   onJump: (messageId: string) => void
 }
@@ -61,9 +59,8 @@ function clip(text: string): string {
 /**
  * 对话右上角的消息导航。
  *
- * 悬停展开，点一条跳过去。它解决的问题是“这段对话里翻不到刚才那轮”，所以
- * 入口只在消息足够多时出现（阈值可配，默认 10 条）：短对话里列表本身就是
- * 噪音，右下角还有回到最新的按钮。
+ * 悬停展开，点一条跳过去。它解决的问题是“这段对话里翻不到刚才那轮”。
+ * 启用时只要对话里已有消息就显示入口，空对话不渲染。
  *
  * 浮层是绝对定位的，不参与布局：展开时不能把对话推下去，阅读位置一移动，
  * 用户回头就找不到自己刚才看到的那句了。
@@ -74,7 +71,6 @@ function clip(text: string): string {
 export function MessageNav({
   messages,
   enabled,
-  minCount,
   onJump,
 }: MessageNavProps): React.JSX.Element | null {
   const [open, setOpen] = useState(false)
@@ -140,7 +136,7 @@ export function MessageNav({
     return list
   }, [messages, range.start, range.end])
 
-  if (!enabled || messages.length <= minCount) return null
+  if (!enabled || messages.length === 0) return null
 
   function jump(id: string): void {
     // 跳完就收起：浮层盖在对话顶部，留着会挡住刚落位的那条消息。

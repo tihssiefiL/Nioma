@@ -27,24 +27,29 @@ function manyMessages(count: number): ChatMessage[] {
 afterEach(cleanup)
 
 describe('MessageNav', () => {
-  it('消息数没超过阈值时不渲染', () => {
+  it('只有少量消息时也渲染入口', () => {
+    render(<MessageNav messages={manyMessages(1)} enabled onJump={() => undefined} />)
+    expect(screen.getByRole('button', { name: /消息导航（共 1 条）/ })).toBeTruthy()
+  })
+
+  it('空对话时不渲染', () => {
     const { container } = render(
-      <MessageNav messages={manyMessages(10)} enabled minCount={10} onJump={() => undefined} />,
+      <MessageNav messages={[]} enabled onJump={() => undefined} />,
     )
     expect(container.firstChild).toBeNull()
   })
 
   it('关掉开关后不渲染', () => {
     const { container } = render(
-      <MessageNav messages={manyMessages(30)} enabled={false} minCount={10} onJump={() => undefined} />,
+      <MessageNav messages={manyMessages(30)} enabled={false} onJump={() => undefined} />,
     )
     expect(container.firstChild).toBeNull()
   })
 
-  it('超过阈值时出现入口，悬停展开全部消息', () => {
+  it('出现入口，悬停展开全部消息', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const messages = manyMessages(12)
-    render(<MessageNav messages={messages} enabled minCount={10} onJump={() => undefined} />)
+    render(<MessageNav messages={messages} enabled onJump={() => undefined} />)
 
     const trigger = screen.getByRole('button', { name: /消息导航（共 12 条）/ })
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
@@ -67,7 +72,7 @@ describe('MessageNav', () => {
 
   it('点一条消息把它交给对话视图，然后收起浮层', () => {
     const onJump = vi.fn()
-    render(<MessageNav messages={manyMessages(12)} enabled minCount={10} onJump={onJump} />)
+    render(<MessageNav messages={manyMessages(12)} enabled onJump={onJump} />)
 
     const trigger = screen.getByRole('button', { name: /消息导航（共 12 条）/ })
     fireEvent.pointerOver(trigger, { relatedTarget: document.body })
@@ -83,7 +88,6 @@ describe('MessageNav', () => {
       <MessageNav
         messages={[...manyMessages(10), message('m11', { text: long })]}
         enabled
-        minCount={10}
         onJump={() => undefined}
       />,
     )
@@ -96,7 +100,7 @@ describe('MessageNav', () => {
   })
 
   it('Esc 收起并回到入口', () => {
-    render(<MessageNav messages={manyMessages(12)} enabled minCount={10} onJump={() => undefined} />)
+    render(<MessageNav messages={manyMessages(12)} enabled onJump={() => undefined} />)
     const trigger = screen.getByRole('button', { name: /消息导航（共 12 条）/ })
     fireEvent.pointerOver(trigger, { relatedTarget: document.body })
     trigger.focus()
@@ -108,7 +112,7 @@ describe('MessageNav', () => {
   })
 
   it('5000 条消息只挂载视口附近的行，滚动后按需切换（第十五轮）', async () => {
-    render(<MessageNav messages={manyMessages(5000)} enabled minCount={10} onJump={() => undefined} />)
+    render(<MessageNav messages={manyMessages(5000)} enabled onJump={() => undefined} />)
     const trigger = screen.getByRole('button', { name: /消息导航（共 5000 条）/ })
     fireEvent.pointerOver(trigger, { relatedTarget: document.body })
     const panel = document.querySelector('.message-nav-panel')!
@@ -142,7 +146,7 @@ describe('MessageNav', () => {
       }),
       message('m12', { role: 'assistant', text: '', steps: [] }),
     ]
-    render(<MessageNav messages={messages} enabled minCount={10} onJump={() => undefined} />)
+    render(<MessageNav messages={messages} enabled onJump={() => undefined} />)
 
     const trigger = screen.getByRole('button', { name: /消息导航（共 12 条）/ })
     fireEvent.pointerOver(trigger, { relatedTarget: document.body })

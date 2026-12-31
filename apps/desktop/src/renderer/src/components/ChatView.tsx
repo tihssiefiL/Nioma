@@ -69,10 +69,8 @@ import {
   draftsAtom,
   inlineFilesAtom,
   sidePanelTabAtom,
-  clampMessageNavMinCount,
   focusTurnAtom,
   messageNavEnabledAtom,
-  messageNavMinCountAtom,
   mergeComposerDraftAtom,
   type PickedElementDraft,
   searchOpenAtom,
@@ -182,10 +180,9 @@ type PendingScroll =
       messageId?: string
       turnId?: string
       assistantOnly?: boolean
-      /** 非居中定位时：目标消息顶部相对滚动容器顶部的期望偏移。 */
+      /** 目标消息顶部相对滚动容器顶部的期望偏移。 */
       offset: number
-      /** 居中滚动（导航/搜索跳转）。 */
-      center?: boolean
+      /** 目标已在挂载窗口内时平滑滚动；跨窗口先移窗后直接定位。 */
       smooth?: boolean
       highlight?: boolean
       onDone?: () => void
@@ -202,6 +199,9 @@ function computeLayoutVersion(container?: HTMLElement | null): string {
     typeof document !== 'undefined' ? getComputedStyle(document.documentElement).fontSize : ''
   return `${width}:${inner}:${dpr.toFixed(2)}:${fontSize}`
 }
+
+/** 跳转定位时目标消息顶部相对滚动容器顶部的留白。 */
+const MESSAGE_JUMP_TOP_OFFSET = 16
 
 function highlightMessageRow(row: HTMLElement): void {
   row.classList.remove('turn-focus')
@@ -373,6 +373,7 @@ export function ChatView(): React.JSX.Element {
   const lastAnchorRef = useRef<{ messageId: string; offset: number; index: number } | null>(null)
   const lastPersistedAnchorRef = useRef<string>('')
   const scrollRafRef = useRef<number | null>(null)
+  const scrollAnimRef = useRef<number | null>(null)
   /** 程序化 scrollTop 校正期间忽略随之而来的 scroll 事件，避免多步重排中间态回写锚点。 */
   const suppressScrollSyncRef = useRef(false)
   const suppressScrollRafRef = useRef<number | null>(null)
@@ -1129,13 +1130,13 @@ export function ChatView(): React.JSX.Element {
     }
     return undefined
   }, [historyMessages])
-  // 右上角消息导航的显示条件：开关 + 消息数阈值，都在外观设置里配置。
+  // 右上角消息导航只受外观设置里的显示开关控制。
   const messageNavEnabled = useAtomValue(messageNavEnabledAtom)
-  const messageNavMinCount = clampMessageNavMinCount(useAtomValue(messageNavMinCountAtom))
   useEffect(
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current)
+      if (scrollAnimRef.current !== null) cancelAnimationFrame(scrollAnimRef.current)
       if (suppressScrollRafRef.current !== null) cancelAnimationFrame(suppressScrollRafRef.current)
       // 关掉对话区（切视图、退出）时把最后一段滚动位置落盘。
       flushScroll()
@@ -1175,6 +1176,7 @@ export function ChatView(): React.JSX.Element {
 
   /** 会话切换时把上一个会话的待写位置落盘，并重置窗口/锚点状态。 */
   useEffect(() => {
+    cancelScrollAnimation()
     restoredSessionRef.current = null
     pendingScrollRef.current = null
     pendingRetriesRef.current = 0
@@ -1208,7 +1210,7 @@ export function ChatView(): React.JSX.Element {
     const target = focusTurn
     const found = revealMessage(
       { turnId: target },
-      { smooth: true, highlight: true, onDone: () => setFocusTurn(null) },
+      { highlight: true, onDone: () => setFocusTurn(null) },
     )
     if (!found) {
       // 目标已不在当前分支（删除/回退）时清空，避免反复尝试。
@@ -1227,7 +1229,7 @@ export function ChatView(): React.JSX.Element {
     const target = executionAnchor
     const found = revealMessage(
       { turnId: target, assistantOnly: true },
-      { smooth: true, highlight: true, onDone: () => setExecutionAnchor(null) },
+      { highlight: true, onDone: () => setExecutionAnchor(null) },
     )
     if (!found) {
       if (!historyMessagesRef.current.some((message) => message.turnId === target)) {
@@ -1420,6 +1422,53 @@ export function ChatView(): React.JSX.Element {
     })
   }
 
+  function cancelScrollAnimation(): void {
+    if (scrollAnimRef.current === null) return
+    cancelAnimationFrame(scrollAnimRef.current)
+    scrollAnimRef.current = null
+  }
+
+  /**
+   * 平滑滚动到目标消息顶部。每帧按目标当前真实位置重算终点，
+   * 动画期间发生的高度变化也能最终对齐，不会停在半路。
+   */
+  function animateScrollToTarget(
+    element: HTMLElement,
+    target: HTMLElement,
+    offset: number,
+    onDone: () => void,
+  ): void {
+    cancelScrollAnimation()
+    const startedTop = element.scrollTop
+    const startedAt = performance.now()
+    const duration = 260
+    const goalTop = (): number => {
+      const targetTop = target.getBoundingClientRect().top - element.getBoundingClientRect().top
+      const max = Math.max(0, element.scrollHeight - element.clientHeight)
+      return Math.max(0, Math.min(max, element.scrollTop + targetTop - offset))
+    }
+    const step = (now: number): void => {
+      if (!target.isConnected) {
+        scrollAnimRef.current = null
+        onDone()
+        return
+      }
+      const goal = goalTop()
+      const progress = Math.min(1, Math.max(0, (now - startedAt) / duration))
+      const eased = 1 - Math.pow(1 - progress, 3)
+      element.scrollTop = startedTop + (goal - startedTop) * eased
+      if (progress < 1) {
+        scrollAnimRef.current = requestAnimationFrame(step)
+        return
+      }
+      scrollAnimRef.current = null
+      const finalTop = goalTop()
+      if (Math.abs(finalTop - element.scrollTop) > 0.5) element.scrollTop = finalTop
+      onDone()
+    }
+    scrollAnimRef.current = requestAnimationFrame(step)
+  }
+
   /**
    * 滚动处理（rAF 合并）：更新跟随/跳转按钮、记录阅读锚点、按需滑动窗口。
    * 不在这里同步读取大量 DOM 属性；只在已挂载窗口内找到视口顶部锚点。
@@ -1428,7 +1477,7 @@ export function ChatView(): React.JSX.Element {
     const element = scrollRef.current
     const sessionId = activeSessionIdRef.current
     if (!element || !sessionId) return
-    if (suppressScrollSyncRef.current) return
+    if (suppressScrollSyncRef.current || scrollAnimRef.current !== null) return
     const nearBottom = isNearBottom(element.scrollTop, element.scrollHeight, element.clientHeight)
     if (followOutputRef.current !== nearBottom) {
       followOutputRef.current = nearBottom
@@ -1507,6 +1556,7 @@ export function ChatView(): React.JSX.Element {
   }
 
   function scrollToLatest(): void {
+    cancelScrollAnimation()
     followOutputRef.current = true
     setShowJump(false)
     const sessionId = activeSessionIdRef.current
@@ -1529,7 +1579,7 @@ export function ChatView(): React.JSX.Element {
    */
   function revealMessage(
     target: { messageId?: string; turnId?: string; assistantOnly?: boolean },
-    options: { smooth?: boolean; highlight?: boolean; onDone?: () => void } = {},
+    options: { highlight?: boolean; onDone?: () => void } = {},
   ): boolean {
     const sessionId = activeSessionIdRef.current
     if (!sessionId) return false
@@ -1544,6 +1594,7 @@ export function ChatView(): React.JSX.Element {
       )
     }
     if (index === undefined || index < 0) return false
+    cancelScrollAnimation()
     followOutputRef.current = false
     setShowJump(true)
     const current = resolvedWindowRef.current
@@ -1556,10 +1607,9 @@ export function ChatView(): React.JSX.Element {
       ...(target.messageId ? { messageId: target.messageId } : {}),
       ...(target.turnId ? { turnId: target.turnId } : {}),
       ...(target.assistantOnly ? { assistantOnly: true } : {}),
-      offset: 0,
-      center: true,
-      // 跨未挂载历史跳转直接定位（不做长距离平滑滚动动画），避免目标迟迟不可见。
-      smooth: inWindow && (options.smooth ?? true),
+      // 顶部对齐并留出少量间距：助手回复可能远高于视口，居中会把开头滚出屏幕。
+      offset: MESSAGE_JUMP_TOP_OFFSET,
+      smooth: inWindow,
       highlight: options.highlight ?? true,
       ...(options.onDone ? { onDone: options.onDone } : {}),
     }
@@ -1569,7 +1619,7 @@ export function ChatView(): React.JSX.Element {
   }
 
   function jumpToMessage(id: string): void {
-    revealMessage({ messageId: id }, { smooth: true, highlight: true })
+    revealMessage({ messageId: id }, { highlight: true })
   }
 
   // 打开/切到前台即刷新会话 LRU 的真实访问时间。
@@ -1650,6 +1700,7 @@ export function ChatView(): React.JSX.Element {
       total: historyTotal,
       mounted: resolvedWindow.end - resolvedWindow.start,
     }
+    if (scrollAnimRef.current !== null) return
     const pending = pendingScrollRef.current
     if (pending) {
       if (pending.kind === 'bottom') {
@@ -1719,41 +1770,46 @@ export function ChatView(): React.JSX.Element {
       }
       pendingRetriesRef.current = 0
       pendingScrollRef.current = null
-      if (pending.center) {
-        target.scrollIntoView({ block: 'center', behavior: pending.smooth ? 'smooth' : 'auto' })
-        if (pending.highlight) highlightMessageRow(target)
-        pending.onDone?.()
-        return
-      }
       const containerTop = element.getBoundingClientRect().top
       const actualOffset = target.getBoundingClientRect().top - containerTop
       const delta = actualOffset - pending.offset
+      const finish = (): void => {
+        if (!target.isConnected) {
+          pending.onDone?.()
+          return
+        }
+        const settled = target.getBoundingClientRect().top - element.getBoundingClientRect().top
+        const targetId = target.getAttribute('data-message-id') ?? ''
+        const targetIndex = historyIndexRef.current.get(targetId)
+        if (targetIndex !== undefined) {
+          lastAnchorRef.current = { messageId: targetId, offset: settled, index: targetIndex }
+          persistCurrentAnchor(element, { messageId: targetId, offset: settled })
+        }
+        if (pending.highlight) highlightMessageRow(target)
+        const diagnostics = restoreDiagnosticsRef.current
+        if (diagnostics && diagnostics.sessionId === sessionId) {
+          restoreDiagnosticsRef.current = null
+          ;(window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore = {
+            sessionId,
+            method: diagnostics.method,
+            targetMessageId: diagnostics.targetMessageId,
+            expectedOffset: diagnostics.expectedOffset,
+            actualOffset: Math.round(settled * 10) / 10,
+            errorPx: Math.round(Math.abs(settled - diagnostics.expectedOffset) * 10) / 10,
+            elapsedMs: Math.round((performance.now() - diagnostics.startedAt) * 10) / 10,
+            ok: Math.abs(settled - diagnostics.expectedOffset) <= 2,
+          }
+        }
+        pending.onDone?.()
+      }
+      if (pending.smooth && Math.abs(delta) > 0.5) {
+        animateScrollToTarget(element, target, pending.offset, finish)
+        return
+      }
       if (Math.abs(delta) > 0.5) {
         setScrollTopProgrammatically(element, element.scrollTop + delta)
       }
-      const settled = target.getBoundingClientRect().top - element.getBoundingClientRect().top
-      const targetId = target.getAttribute('data-message-id') ?? ''
-      const targetIndex = historyIndexRef.current.get(targetId)
-      if (targetIndex !== undefined) {
-        lastAnchorRef.current = { messageId: targetId, offset: settled, index: targetIndex }
-        persistCurrentAnchor(element, { messageId: targetId, offset: settled })
-      }
-      if (pending.highlight) highlightMessageRow(target)
-      const diagnostics = restoreDiagnosticsRef.current
-      if (diagnostics && diagnostics.sessionId === sessionId) {
-        restoreDiagnosticsRef.current = null
-        ;(window as unknown as { __benchScrollRestore?: unknown }).__benchScrollRestore = {
-          sessionId,
-          method: diagnostics.method,
-          targetMessageId: diagnostics.targetMessageId,
-          expectedOffset: diagnostics.expectedOffset,
-          actualOffset: Math.round(settled * 10) / 10,
-          errorPx: Math.round(Math.abs(settled - diagnostics.expectedOffset) * 10) / 10,
-          elapsedMs: Math.round((performance.now() - diagnostics.startedAt) * 10) / 10,
-          ok: Math.abs(settled - diagnostics.expectedOffset) <= 2,
-        }
-      }
-      pending.onDone?.()
+      finish()
       return
     }
     const layoutChanged = lastLayoutVersionRef.current !== layoutVersion
@@ -2698,7 +2754,6 @@ export function ChatView(): React.JSX.Element {
           <MessageNav
             messages={messages}
             enabled={messageNavEnabled}
-            minCount={messageNavMinCount}
             onJump={jumpToMessage}
           />
           <Tooltip label="搜索对话 (⌘F)">
