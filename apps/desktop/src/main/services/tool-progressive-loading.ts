@@ -352,6 +352,14 @@ export interface ProgressiveRegistryOptions {
   maxConsecutiveDiscoveryCalls?: number
   /** 连续无进展搜索上限（严格防护时生效）。 */
   maxNoProgressDiscoveryCalls?: number
+  /**
+   * Round 24.3.3（D 可选优化，默认关闭）：一次发现命中某工具后，把同组的相关工具
+   * 批量激活，减少「一次需要多个相关工具却逐个发现」的额外往返。
+   * 仅在显式发现时生效，不扩大首请求工具集；权限/禁用/MCP 离线约束保持不变。
+   */
+  batchGroupDiscovery?: boolean
+  /** 单次发现最多额外激活的同组工具数（默认 4，有界）。 */
+  maxBatchGroupTools?: number
 }
 
 export const DEFAULT_MAX_DISCOVERY_CALLS = 2
@@ -419,6 +427,8 @@ export class ToolProgressiveRegistry {
   private readonly loopGuardEnabled: boolean
   private readonly maxConsecutiveDiscoveryCalls: number
   private readonly maxNoProgressDiscoveryCalls: number
+  private readonly batchGroupDiscovery: boolean
+  private readonly maxBatchGroupTools: number
   private consecutiveDiscoveryCalls = 0
   private noProgressDiscoveryCalls = 0
   private loopGuardBlocks = 0
@@ -458,6 +468,8 @@ export class ToolProgressiveRegistry {
       options.maxConsecutiveDiscoveryCalls ?? DEFAULT_MAX_CONSECUTIVE_DISCOVERY_CALLS
     this.maxNoProgressDiscoveryCalls =
       options.maxNoProgressDiscoveryCalls ?? DEFAULT_MAX_NO_PROGRESS_DISCOVERY_CALLS
+    this.batchGroupDiscovery = options.batchGroupDiscovery === true
+    this.maxBatchGroupTools = Math.max(0, Math.trunc(options.maxBatchGroupTools ?? 4))
     this.disabled = new Set(options.disabledTools ?? [])
     this.permissionCheck = options.permissionCheck ?? (() => ({ allowed: true }))
     this.discoveryFailureInjected = options.discoveryFailure === true
@@ -833,10 +845,26 @@ export class ToolProgressiveRegistry {
       this.record({ kind: 'search', query: trimmed, error: 'tool_not_found' })
       return emptyResult('tool_not_found')
     }
-    const matchedEntries = ranked
+    const rankedEntries = ranked
       .slice(0, limit)
       .map((item) => this.entries.get(item.name))
       .filter((entry): entry is ProgressiveToolSpec => Boolean(entry))
+    const matchedEntries = [...rankedEntries]
+    if (this.batchGroupDiscovery && matchedEntries.length > 0 && this.maxBatchGroupTools > 0) {
+      // 相关工具批量发现：仅按命中工具所属分组补齐同组可用工具（不改权限/禁用/离线语义）。
+      const groups = new Set(matchedEntries.map((entry) => entry.group))
+      const matchedNames = new Set(matchedEntries.map((entry) => entry.name))
+      let added = 0
+      for (const entry of [...this.entries.values()].sort((a, b) => a.name.localeCompare(b.name, 'en'))) {
+        if (added >= this.maxBatchGroupTools) break
+        if (matchedNames.has(entry.name)) continue
+        if (!groups.has(entry.group)) continue
+        if (!this.isAvailable(entry)) continue
+        matchedEntries.push(entry)
+        matchedNames.add(entry.name)
+        added += 1
+      }
+    }
     const matched = matchedEntries.map((entry) => entry.name)
     const loaded: string[] = []
     const alreadyLoaded: string[] = []

@@ -87,6 +87,22 @@ import { assessBudgetGuarantee, assertBudgetGuaranteeConfig } from './measuremen
 import { redactReport, redactText } from './redaction'
 import { createSideEffectFreeToolExecutor, createIsolatedTaskWorkspace } from './workspace'
 import { applyScenarioTurnSwitch, createScenarioToolSession } from '../scenario-tool-session'
+import {
+  TaskFinalizationController,
+  classifyCompletion,
+  type CompletionClass,
+  type FinalizationDecision,
+} from '../round24.3.3/task-phase'
+import {
+  EMPTY_STATE_SNAPSHOT,
+  ProgressGovernor,
+  type ProgressGovernorMode,
+  type WorkspaceStateSnapshot,
+} from '../round24.3.3/progress-governor'
+import {
+  buildRequestDiagnostic,
+  type RequestDiagnosticRecord,
+} from '../round24.3.3/diagnostics'
 
 export type {
   ProviderClient,
@@ -493,6 +509,8 @@ interface TaskRuntime {
     failedCheckIds?: string[]
     checkIds?: string[]
   }
+  /** 只读状态快照（文件/页面/子任务版本），供无进展治理判断使用。 */
+  stateSnapshot(): WorkspaceStateSnapshot
   cleanup(): void
 }
 
@@ -508,6 +526,11 @@ function createTaskRuntime(scenario: RoundScenario, options: { requireOsSandbox?
           initialFiles,
           ...(options.requireOsSandbox ? { requireOsSandbox: true } : {}),
         }),
+      stateSnapshot: () => ({
+        fileVersions: runtime.workspace.fileVersions(),
+        pageVersion: runtime.workspace.pageStateVersion(),
+        delegationStates: runtime.workspace.delegationStates(),
+      }),
       cleanup: () => runtime.cleanup(),
     }
   }
@@ -525,6 +548,7 @@ function createTaskRuntime(scenario: RoundScenario, options: { requireOsSandbox?
       return handler(args)
     },
     validate: (observed) => validateTaskOutcome(observed, scenario.fixture.goal),
+    stateSnapshot: () => EMPTY_STATE_SNAPSHOT,
     cleanup: () => isolated.cleanup(),
   }
 }
@@ -780,7 +804,101 @@ export async function runRealEval(
           let lastTurnSig: string | null = null
           let repeatedTurnStreak = 0
           const maxLoopIterations = 64
+          const finalization = new TaskFinalizationController({
+            userGoal: scenario.userInput,
+            maxRequests: taskRequestLimit,
+            policy: { enabled: config.finalizationPolicy === 'reserve' },
+          })
+          const governorMode: ProgressGovernorMode = config.progressGovernor ?? 'shadow'
+          const governor = new ProgressGovernor({ mode: governorMode })
+          let finalReplyProduced = false
+          let finalizationRequests = 0
+          let finalizationTriggeredCount = 0
+          let finalizationDegraded = false
+          let finalizationChargedInput = 0
+          let finalizationChargedOutput = 0
+          let finalizationChargedCost = 0
+          let pendingProgressReminder: string | null = null
+          let lastTurnReminderIssued = false
+          let pendingRequestDiag: {
+            requestEntry: Record<string, unknown>
+            decision: FinalizationDecision
+            requestIndex: number
+            attempt: number
+            finishReason: string | null
+            finishAnomaly: string | null
+            emptyResponse: boolean
+            inputTokens: number | null
+            outputTokens: number | null
+            cacheReadTokens: number | null
+            cacheWriteTokens: number | null
+            durationMs: number
+            toolDiag: Array<{
+              name: string
+              args?: unknown
+              ok: boolean
+              error?: string | null
+              duplicateClass?: import('../round24.3.3/progress-governor').DuplicateCallClass
+              progressMade?: boolean
+            }>
+          } | null = null
+          let lastTurnPhase: FinalizationDecision['phase'] = 'executing'
+          let lastRemainingBudget = taskRequestLimit
 
+          const attachRequestDiagnostics = (input: {
+            finalReply: boolean
+            repetitionDetected?: boolean
+            duplicateReminderIssued?: boolean
+          }): void => {
+            if (!pendingRequestDiag) return
+            const pending = pendingRequestDiag
+            pendingRequestDiag = null
+            const stats = session.getStats()
+            const record: RequestDiagnosticRecord = buildRequestDiagnostic({
+              scenarioId: scenario.id,
+              mode,
+              repeatIndex,
+              requestIndex: pending.requestIndex,
+              attempt: pending.attempt,
+              phase: pending.decision.phase,
+              remainingRequestBudget: pending.decision.remainingRequests,
+              activeToolCount: stats.activeToolCount,
+              requestedToolNames: Array.isArray(pending.requestEntry.requestedToolNames)
+                ? (pending.requestEntry.requestedToolNames as string[])
+                : [],
+              toolCalls: pending.toolDiag,
+              discoveryAttempts: stats.searchAttempts,
+              fallbackReasons: [...taskFallbackReasons],
+              finalReplyProduced: input.finalReply,
+              finalizationTriggered: pending.decision.forceFinalReply,
+              providerFinishReason: pending.finishReason,
+              providerFinishReasonAnomaly: pending.finishAnomaly,
+              inputTokens: pending.inputTokens,
+              outputTokens: pending.outputTokens,
+              cacheReadTokens: pending.cacheReadTokens,
+              cacheWriteTokens: pending.cacheWriteTokens,
+              requestDurationMs: pending.durationMs,
+              emptyResponse: pending.emptyResponse,
+              repetitionDetected: input.repetitionDetected === true,
+              invalidArgumentCalls: Array.isArray(pending.requestEntry.invalidArgumentCalls)
+                ? (pending.requestEntry.invalidArgumentCalls as string[])
+                : [],
+              duplicateReminderIssued: input.duplicateReminderIssued === true,
+              completionNoticesInjected: pending.decision.notices.filter(
+                (notice) => notice.kind === 'completion_notice',
+              ).length,
+              toolChoiceRestricted: pending.decision.restrictToolCalls,
+              toolChoiceDegraded: finalizationDegraded,
+            })
+            pending.requestEntry.diagnostics = record
+            pending.requestEntry.phase = record.phase
+            pending.requestEntry.remainingRequestBudget = record.remainingRequestBudget
+            pending.requestEntry.finalReplyProduced = record.finalReplyProduced
+            pending.requestEntry.finalizationTriggered = record.finalizationTriggered
+            pending.requestEntry.progressMade = record.progressMade
+            pending.requestEntry.duplicateCallClasses = record.duplicateCallClasses
+            pending.requestEntry.requestDurationMs = record.requestDurationMs
+          }
           try {
             for (let loopIndex = 0; loopIndex < maxLoopIterations; loopIndex += 1) {
               if (options.signal?.aborted) {
@@ -807,24 +925,53 @@ export async function runRealEval(
                 firstRequestActiveToolCount = requestSlot.activeToolNames.length
               }
               taskModelTurns += 1
-              const activeTools = requestSlot.activeTools.map(
+              const decision = finalization.beforeRequest(taskModelTurns - 1)
+              lastTurnPhase = decision.phase
+              lastRemainingBudget = decision.remainingRequests
+              if (decision.forceFinalReply) {
+                finalizationTriggeredCount += 1
+                finalizationRequests += 1
+              }
+              for (const notice of decision.notices) {
+                messages.push({ role: 'user', content: notice.text })
+              }
+              if (pendingProgressReminder) {
+                messages.push({ role: 'user', content: pendingProgressReminder })
+                pendingProgressReminder = null
+              }
+              const activeToolDeclarations = requestSlot.activeTools.map(
                 (tool) => JSON.parse(tool.serializedJson) as unknown,
               )
-              const provisionalRequest: ProviderRequest = {
+              let requestTools = decision.omitTools ? [] : activeToolDeclarations
+              let requestToolChoice = decision.toolChoice
+              const buildProvisionalRequest = (): ProviderRequest => ({
                 provider: config.provider,
                 model: config.model,
                 system,
-                tools: activeTools,
+                tools: requestTools,
                 messages,
                 maxOutputTokens: PER_REQUEST_MAX_OUTPUT_TOKENS,
                 timeoutMs: config.timeoutMs,
                 ...(options.signal ? { signal: options.signal } : {}),
+                ...(requestToolChoice ? { toolChoice: requestToolChoice } : {}),
                 baseUrl,
                 apiKey,
-              }
-              const serializedRequest = serializeProviderRequestBody(provisionalRequest)
+              })
+              let provisionalRequest = buildProvisionalRequest()
+              let serializedRequest = serializeProviderRequestBody(provisionalRequest)
+              let compatRetryBudget = 0
+              let compatRetryPending = false
               let response: ProviderResponse | null = null
-              for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
+              for (
+                let attempt = 0;
+                attempt <= config.maxRetries + compatRetryBudget;
+                attempt += 1
+              ) {
+                if (attempt > 0) {
+                  // 兼容降级后重建请求（tools 置空、去掉 tool_choice），保留同一 messages 前缀。
+                  provisionalRequest = buildProvisionalRequest()
+                  serializedRequest = serializeProviderRequestBody(provisionalRequest)
+                }
                 if (options.signal?.aborted) {
                   taskCancelled = true
                   cancelled = true
@@ -895,7 +1042,30 @@ export async function runRealEval(
                     inputTokenUpperBound: reservation.reservation.inputTokenUpperBound,
                     maxOutputTokensAllowed: reservation.reservation.maxOutputTokens,
                     retryable: failure.retryable,
+                    phase: decision.phase,
+                    remainingRequestBudget: decision.remainingRequests,
+                    finalizationTriggered: decision.forceFinalReply,
+                    finalReplyProduced: false,
+                    toolChoiceRestricted: decision.restrictToolCalls,
+                    toolChoiceDegraded: finalizationDegraded,
                   } satisfies Record<string, unknown>)
+                  if (
+                    decision.toolChoice === 'none' &&
+                    failure.providerCode === 'provider_http_400' &&
+                    !compatRetryPending &&
+                    finalization.noteToolChoiceRejected()
+                  ) {
+                    // Provider 拒绝 tool_choice：安全降级为不下发工具的纯文本收尾（有界，每任务一次，
+                    // 仍计入请求数/Token/费用预算）。
+                    finalizationDegraded = true
+                    compatRetryPending = true
+                    compatRetryBudget = 1
+                    requestTools = []
+                    requestToolChoice = undefined
+                    const degradedEntry = requestsReport[requestsReport.length - 1]
+                    if (degradedEntry) degradedEntry.toolChoiceDegraded = true
+                    continue
+                  }
                   const mayRetry =
                     failure.retryable &&
                     attempt < config.maxRetries &&
@@ -952,6 +1122,13 @@ export async function runRealEval(
                 const chargedOutput = chargedRecord?.outputTokens ?? 0
                 taskChargedInput += chargedInput
                 taskChargedOutput += chargedOutput
+                if (decision.forceFinalReply) {
+                  finalizationChargedInput += chargedInput
+                  finalizationChargedOutput += chargedOutput
+                  if (costAfter !== null && costBefore !== null) {
+                    finalizationChargedCost += costAfter - costBefore
+                  }
+                }
                 const usageValid =
                   usage.providerUsagePresent === true &&
                   usage.usageAnomaly !== true &&
@@ -1010,6 +1187,21 @@ export async function runRealEval(
                 } satisfies Record<string, unknown>
                 requestsReport.push(requestEntry)
                 lastRequestEntry = requestEntry
+                pendingRequestDiag = {
+                  requestEntry,
+                  decision,
+                  requestIndex: taskModelTurns - 1,
+                  attempt,
+                  finishReason,
+                  finishAnomaly,
+                  emptyResponse: response.emptyResponse === true,
+                  inputTokens: usageValid ? (usage.inputTokens as number) : null,
+                  outputTokens: usageValid ? (usage.outputTokens as number) : null,
+                  cacheReadTokens: usageValid ? (usage.cacheReadTokens ?? null) : null,
+                  cacheWriteTokens: usageValid ? (usage.cacheWriteTokens ?? null) : null,
+                  durationMs: Date.now() - started,
+                  toolDiag: [],
+                }
                 break
               }
               if (!response) {
@@ -1027,6 +1219,8 @@ export async function runRealEval(
                   content: response.content ?? '',
                   claimedCompletion: false,
                 })
+                finalization.recordAssistantReply({ content: '', toolCallCount: 1 })
+                attachRequestDiagnostics({ finalReply: false })
                 taskError = finishAnomaly
                 stopReason = 'error'
                 failedStop = config.failStop
@@ -1039,6 +1233,10 @@ export async function runRealEval(
                   content,
                   claimedCompletion: content.trim().length > 0,
                 })
+                finalization.recordAssistantReply({ content, toolCallCount: 0 })
+                const replyProduced = content.trim().length > 0
+                if (replyProduced) finalReplyProduced = true
+                attachRequestDiagnostics({ finalReply: replyProduced })
                 hasFinal = true
                 stopReason = content.trim().length === 0 ? 'empty_response' : 'completed'
                 break
@@ -1050,6 +1248,11 @@ export async function runRealEval(
                 repeatedTurnStreak = 1
               }
               if (repeatedTurnStreak > MAX_REPEATED_MODEL_TURNS) {
+                attachRequestDiagnostics({
+                  finalReply: false,
+                  repetitionDetected: true,
+                  duplicateReminderIssued: lastTurnReminderIssued,
+                })
                 taskError = 'repetition'
                 stopReason = 'error'
                 failedStop = config.failStop
@@ -1067,6 +1270,20 @@ export async function runRealEval(
                   },
                 })),
               })
+              const stateBeforeTurn = runtime.stateSnapshot()
+              const governedCalls: Array<{
+                name: string
+                args?: Record<string, unknown>
+                ok: boolean
+                error?: string | null
+                result?: unknown
+              }> = []
+              const finalizationObservations: Array<{
+                name: string
+                args?: Record<string, unknown>
+                ok: boolean
+                error?: string | null
+              }> = []
               for (const call of toolCalls) {
                 const fallbackBefore = session.getStats().fallbackCount
                 const invalidArgs = call.invalidArguments === true
@@ -1106,6 +1323,27 @@ export async function runRealEval(
                 if (call.name !== TOOL_SEARCH_META_NAME && result.ok && logicalFailure === null) {
                   successfulToolCalls += 1
                 }
+                const callOk = result.ok && logicalFailure === null
+                governedCalls.push({
+                  name: call.name,
+                  args: call.arguments,
+                  ok: callOk,
+                  ...(callOk ? { result: result.ok ? result.result : undefined } : { error: result.ok ? logicalFailure : result.error }),
+                })
+                finalizationObservations.push({
+                  name: call.name,
+                  args: call.arguments,
+                  ok: callOk,
+                  ...(callOk ? {} : { error: result.ok ? logicalFailure : result.error }),
+                })
+                if (pendingRequestDiag) {
+                  pendingRequestDiag.toolDiag.push({
+                    name: call.name,
+                    args: call.arguments,
+                    ok: callOk,
+                    ...(callOk ? {} : { error: result.ok ? logicalFailure : result.error }),
+                  })
+                }
                 const statsAfter = session.getStats()
                 if (statsAfter.fallbackCount > fallbackBefore) {
                   const reason = statsAfter.fallbackReasons[statsAfter.fallbackReasons.length - 1]
@@ -1114,6 +1352,37 @@ export async function runRealEval(
                   }
                 }
               }
+              const stateAfterTurn = runtime.stateSnapshot()
+              const verdict = governor.observeTurn({
+                calls: governedCalls,
+                stateBefore: stateBeforeTurn,
+                stateAfter: stateAfterTurn,
+              })
+              finalization.recordToolCalls(finalizationObservations)
+              if (pendingRequestDiag) {
+                pendingRequestDiag.toolDiag.forEach((item, index) => {
+                  const classification = verdict.classifications[index]
+                  if (classification) item.duplicateClass = classification
+                  item.progressMade = verdict.progressMade
+                })
+              }
+              lastTurnReminderIssued = verdict.reminderIssued
+              if (verdict.reminder) pendingProgressReminder = verdict.reminder
+              if (lastRequestEntry && Array.isArray(lastRequestEntry.toolOutcomes)) {
+                const outcomes = lastRequestEntry.toolOutcomes as Array<Record<string, unknown>>
+                outcomes.forEach((item, index) => {
+                  const classification = verdict.classifications[index]
+                  if (classification) item.duplicateClass = classification
+                })
+                lastRequestEntry.progressMade = verdict.progressMade
+                lastRequestEntry.duplicateCallClasses = verdict.classifications.filter(
+                  (item) => item !== 'none' && item !== 'allowed_polling',
+                )
+              }
+              attachRequestDiagnostics({
+                finalReply: false,
+                duplicateReminderIssued: lastTurnReminderIssued,
+              })
               const switchSpec = scenario.fixture.turnSwitch
               if (switchSpec && !turnSwitched && successfulToolCalls >= switchSpec.afterCalls) {
                 turnSwitched = true
@@ -1214,6 +1483,32 @@ export async function runRealEval(
               ),
               scorerError,
             })
+            const providerErrorFlag =
+              stopReason === 'empty_response' ||
+              (taskError !== null &&
+                (taskError.startsWith('provider_') ||
+                  taskError === 'empty_response' ||
+                  taskError === 'repetition' ||
+                  taskError.startsWith('finish_reason')))
+            const completionSummary = finalization.finish({
+              stopReason,
+              taskError,
+              cancelled: taskCancelled || taskError === 'cancelled',
+              providerError: providerErrorFlag,
+            })
+            const budgetExhausted =
+              stopReason === 'max_requests' || taskError?.startsWith('budget_exceeded') === true
+            const completionClass: CompletionClass = classifyCompletion({
+              goalAchieved: validation.goalAchieved,
+              goalStatus: validation.status,
+              finalReplyProduced,
+              phase: completionSummary.phase,
+              budgetExhausted,
+              providerError: providerErrorFlag,
+              cancelled: taskCancelled || taskError === 'cancelled',
+              toolFailureObserved: taskDiagnostics.toolFailureCount > 0,
+            })
+            const governorStats = governor.getStats()
             const entry: Record<string, unknown> = {
               taskKey: key,
               scenarioId: scenario.id,
@@ -1222,6 +1517,28 @@ export async function runRealEval(
               executed: true,
               status,
               outcome: taskDiagnostics.outcome,
+              taskPhase: completionSummary.phase,
+              completionClass,
+              finalReplyProduced,
+              finalReplyChars: finalization.getFinalContentLength(),
+              goalCompletedWithoutReply: validation.goalAchieved && !finalReplyProduced,
+              claimedCompletion: validation.claimedCompletion === true,
+              falseCompletion: validation.falseCompletion === true,
+              partialCompletion: validation.partialCompletion === true,
+              finalizationTriggeredCount,
+              finalizationRequests,
+              finalizationDegraded,
+              finalizationChargedInputTokens: finalizationChargedInput,
+              finalizationChargedOutputTokens: finalizationChargedOutput,
+              finalizationChargedCost: taskCostKnown ? Number(finalizationChargedCost.toFixed(10)) : null,
+              finalizationForcedFinalRequests: completionSummary.forcedFinalRequests,
+              finalizationNoticesInjected: completionSummary.noticesInjected,
+              governorMode,
+              governorStats,
+              noProgressTurns: governorStats.noProgressTurns,
+              duplicateCallCounts: governorStats.duplicateCounts,
+              progressTurns: governorStats.progressTurns,
+              verificationPassed: completionSummary.verificationPassed,
               goalAchieved: validation.goalAchieved,
               goalStatus: validation.status,
               passedChecks: validation.passedChecks,
@@ -1352,6 +1669,19 @@ export async function runRealEval(
             }
           }),
         ).failureCategoryCounts,
+        completionClasses: {
+          counts: tasksReport.reduce<Record<string, number>>((acc, item) => {
+            const key = typeof item.completionClass === 'string' ? item.completionClass : 'unknown'
+            acc[key] = (acc[key] ?? 0) + 1
+            return acc
+          }, {}),
+          finalReplyCompleted: tasksReport.filter((item) => item.finalReplyProduced === true).length,
+          goalCompletedWithoutReply: tasksReport.filter(
+            (item) => item.goalCompletedWithoutReply === true,
+          ).length,
+          finalizationPolicy: config.finalizationPolicy ?? 'off',
+          progressGovernor: config.progressGovernor ?? 'shadow',
+        },
         pairBudget: config.pairBudget
           ? {
               enabled: true,

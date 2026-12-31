@@ -65,6 +65,12 @@ export interface ProviderRequest {
   apiKey: string
   /** 显式协议选项（Provider 隔离）；缺省按模型家族决定（DeepSeek 家族关闭思考模式）。 */
   thinkingMode?: ThinkingMode
+  /**
+   * 最终回复阶段限制工具调用的 Provider 兼容方式（Round 24.3.3）：
+   * - 'none'：OpenAI Chat Completions `tool_choice:"none"` / Anthropic `tool_choice:{type:"none"}`；
+   *   保留 tools 声明可维持前缀缓存；Provider 不支持时由调用方降级为不下发 tools。
+   */
+  toolChoice?: 'auto' | 'none'
 }
 
 export interface ProviderClient {
@@ -313,6 +319,7 @@ export function serializeProviderRequestBody(request: {
   messages: Array<Record<string, unknown>>
   maxOutputTokens: number
   thinkingMode?: ThinkingMode
+  toolChoice?: 'auto' | 'none'
 }): string {
   const maxTokens = Math.max(1, Math.trunc(request.maxOutputTokens))
   if (request.provider === 'openai-compatible') {
@@ -333,6 +340,7 @@ export function serializeProviderRequestBody(request: {
       ],
     }
     if (tools.length > 0) body.tools = tools
+    if (tools.length > 0 && request.toolChoice === 'none') body.tool_choice = 'none'
     return JSON.stringify(body)
   }
   const tools = request.tools
@@ -345,6 +353,7 @@ export function serializeProviderRequestBody(request: {
     messages: normalizeAnthropicMessages(request.messages),
   }
   if (tools.length > 0) body.tools = tools
+  if (tools.length > 0 && request.toolChoice === 'none') body.tool_choice = { type: 'none' }
   return JSON.stringify(body)
 }
 

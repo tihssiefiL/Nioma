@@ -174,6 +174,11 @@ export class MockBrowserSession {
     return this.pageId === 'export' ? `export:${this.phase}` : this.pageId
   }
 
+  /** 页面状态版本（Round 24.3.3：用于进展判断——状态变化后允许重新观察）。 */
+  stateVersion(): string {
+    return `${this.stateLabel()}#g${this.generation}`
+  }
+
   private snapshotElements(): BrowserSnapshotElement[] {
     if (!this.pageId) return []
     const elements = this.currentElements()
@@ -538,6 +543,7 @@ export class MockBrowserSession {
     return {
       ok: true,
       file,
+      savedInWorkspace: true,
       width: 1280,
       height: 900,
       pageUrl: page.url,

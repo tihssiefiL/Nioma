@@ -79,6 +79,18 @@ export interface RealEvalConfig {
   pairBudget?: boolean
   /** A/D 配对顺序策略：ad（默认）、da 或 alternate（按场景交替）。 */
   pairOrder?: 'ad' | 'da' | 'alternate'
+  /**
+   * 任务收尾与最终回复预算策略（Round 24.3.3，仅评测执行器）：
+   * - off（默认）：保持历史行为，不做收尾强制；
+   * - reserve：接近请求上限时为最终回复预留请求并给出收尾指令。
+   * 生产运行时不受此开关影响。
+   */
+  finalizationPolicy?: 'off' | 'reserve'
+  /**
+   * 重复调用与无进展治理（Round 24.3.3，仅评测执行器）：
+   * - off：关闭；shadow（默认）：只记录诊断；remind：额外给出有界提醒（不阻断工具）。
+   */
+  progressGovernor?: 'off' | 'shadow' | 'remind'
 }
 
 export interface ParsedConfigResult {
@@ -198,6 +210,18 @@ export function parseRealEvalConfig(
     throw new ConfigError(`不支持的配对顺序：${pairOrderRaw}（允许 ad / da / alternate）`)
   }
   const pairOrder = pairOrderRaw as 'ad' | 'da' | 'alternate'
+  const finalizationRaw = get('finalization') ?? 'off'
+  if (!['off', 'reserve'].includes(finalizationRaw)) {
+    throw new ConfigError(`不支持的收尾策略：${finalizationRaw}（允许 off / reserve）`)
+  }
+  const finalizationPolicy = finalizationRaw as 'off' | 'reserve'
+  const progressGovernorRaw = get('progress-governor') ?? 'shadow'
+  if (!['off', 'shadow', 'remind'].includes(progressGovernorRaw)) {
+    throw new ConfigError(
+      `不支持的进展治理模式：${progressGovernorRaw}（允许 off / shadow / remind）`,
+    )
+  }
+  const progressGovernor = progressGovernorRaw as 'off' | 'shadow' | 'remind'
 
   const maxRequests = parsePositiveInt('max-requests', get('max-requests'), 400)
   const maxInputTokens = parsePositiveInt('max-input-tokens', get('max-input-tokens'), 2_000_000)
@@ -389,6 +413,8 @@ export function parseRealEvalConfig(
     maxRequestsPerScenario,
     pairBudget,
     pairOrder,
+    finalizationPolicy,
+    progressGovernor,
   }
   try {
     validateBudgetLimits({
@@ -444,6 +470,8 @@ export function safeConfigSummary(config: RealEvalConfig): Record<string, unknow
     maxRequestsPerScenario: config.maxRequestsPerScenario ?? null,
     pairBudget: config.pairBudget === true,
     pairOrder: config.pairOrder ?? 'ad',
+    finalizationPolicy: config.finalizationPolicy ?? 'off',
+    progressGovernor: config.progressGovernor ?? 'shadow',
     limits: {
       maxRequests: config.maxRequests,
       maxInputTokens: config.maxInputTokens,

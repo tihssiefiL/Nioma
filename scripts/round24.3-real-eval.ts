@@ -14,7 +14,13 @@
  *     --price-input-per-mtok <价格> --price-output-per-mtok <价格> \
  *     --price-cache-read-per-mtok <缓存读取价格，可选> \
  *     --price-cache-write-per-mtok <缓存写入价格，可选> \
- *     --max-cost <预算> --resume
+ *     --max-cost <预算> --resume \
+ *     [--finalization off|reserve] [--progress-governor off|shadow|remind] [--repeat N]
+ *
+ * Round 24.3.3 说明：
+ * - --finalization reserve：为最终回复预留最后一次请求（默认 off，不改变既有行为）；
+ * - --progress-governor shadow|remind：重复调用/无进展诊断（默认 shadow，remind 才有界提醒，不阻断工具）；
+ * - 两个开关对 A/D 模式同时生效，用于 24.3.4 配对复验。
  *
  * 安全边界：
  * - 默认 dry-run，不发起任何网络请求；真实执行需显式授权 + 凭据环境变量；

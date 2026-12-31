@@ -8,6 +8,7 @@
  * - MCP 记录（不伪造默认成功结果，工具缺失返回明确错误）；
  * - 多 Agent 子任务（按任务内容匹配独立分析结论，记录批次/任务/状态）。
  */
+import { createHash } from 'node:crypto'
 import { MockBrowserSession, type BrowserDatasetRow } from './mock-browser'
 import { runBunInSandbox } from './behavior-runner'
 import { BROWSER_EXPORT_ROWS } from './fixtures'
@@ -106,6 +107,37 @@ export class EvalWorkspace2431 {
   readonly todos: Record<string, boolean>
   readonly requireOsSandbox: boolean
   git: { branch: string; commits: Array<{ hash: string; message: string }>; status: string[]; head: string }
+
+  /** Round 24.3.3：截图落盘到模拟工作区，避免模型对「工具返回了文件」做无效读取时失败。 */
+  materializeScreenshot(result: unknown): void {
+    if (!isRecord(result) || result.ok !== true || typeof result.file !== 'string') return
+    const file = result.file
+    if (file in this.files) return
+    this.files[file] = `[mock screenshot] ${file} (1280x900, 占位图片内容)\n`
+  }
+
+  /** 文件版本快照（路径 → 内容摘要），供进展判断使用（不暴露正文）。 */
+  fileVersions(): Record<string, string> {
+    const versions: Record<string, string> = {}
+    for (const [path, content] of Object.entries(this.files)) {
+      versions[path] = `${content.length}:${createHash('sha256').update(content).digest('hex').slice(0, 12)}`
+    }
+    return versions
+  }
+
+  pageStateVersion(): string | null {
+    return this.browser.stateVersion()
+  }
+
+  delegationStates(): Record<string, string> {
+    const states: Record<string, string> = {}
+    this.delegationRuns.forEach((run, runIndex) => {
+      run.tasks.forEach((task, taskIndex) => {
+        states[task.key ?? `run-${runIndex + 1}-task-${taskIndex + 1}`] = task.status
+      })
+    })
+    return states
+  }
 
   constructor(
     seed: ScenarioWorkspaceSeed2431 = {},
@@ -686,8 +718,11 @@ export function createScenarioRuntime2431(
         return workspace.browser.evaluate(args)
       case 'page_tabs':
         return workspace.browser.tabs(args)
-      case 'page_screenshot':
-        return workspace.browser.screenshot()
+      case 'page_screenshot': {
+        const shot = workspace.browser.screenshot()
+        workspace.materializeScreenshot(shot)
+        return shot
+      }
       case 'page_close':
         return workspace.browser.close()
       case 'delegate_agent': {
