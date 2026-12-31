@@ -637,6 +637,9 @@ const api = {
       ipcRenderer.invoke(SEARCH_INDEX_IPC.STATUS),
   },
   diagnostics: {
+    resources: (since: number): Promise<import('@nioma/protocol').ResourceHistory> =>
+      ipcRenderer.invoke(DIAGNOSTICS_IPC.RESOURCES, since),
+    exportResources: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT_RESOURCES),
     logs: (): Promise<TerminalLogSnapshot> => ipcRenderer.invoke(DIAGNOSTICS_IPC.LOGS),
     openLogs: (): Promise<void> => ipcRenderer.invoke(DIAGNOSTICS_IPC.OPEN_LOGS),
     exportLogs: (code: string): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT_LOGS, code),

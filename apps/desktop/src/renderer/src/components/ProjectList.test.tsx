@@ -83,6 +83,16 @@ describe('ProjectList', () => {
       ),
     )
   })
+
+  it('点击头部 ＋ 弹出新建项目气泡，两个入口都带说明', () => {
+    installBridge()
+    render(<ProjectList />)
+
+    fireEvent.click(screen.getByRole('button', { name: '新建项目' }))
+    expect(screen.getByRole('dialog', { name: '新建项目' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^创建空白项目/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^从已有文件夹创建/ })).toBeTruthy()
+  })
 })
 
 describe('ProjectList · 归档视图', () => {

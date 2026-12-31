@@ -76,6 +76,8 @@ export interface TerminalLogSnapshot {
 }
 
 export const DIAGNOSTICS_IPC = {
+  RESOURCES: 'diagnostics:resources',
+  EXPORT_RESOURCES: 'diagnostics:export-resources',
   /** 调用窗口渲染进程自上次采样以来的 CPU 百分比，首次结果仅作基线。 */
   RENDERER_CPU: 'diagnostics:renderer-cpu',
   LOGS: 'diagnostics:logs',
@@ -162,3 +164,22 @@ export const UPDATE_IPC = {
 } as const
 /** 扫描会话数上限：诊断不该变成一次全量历史读取。 */
 export const DIAGNOSTICS_SESSION_LIMIT = 50
+
+export type ResourceGroup = 'total' | 'main' | 'renderer' | 'agent'
+export type ResourceValues = Record<ResourceGroup, number>
+export interface ResourcePoint {
+  ts: number
+  boot: number
+  memory: ResourceValues // KiB，Electron 工作集
+  cpu: ResourceValues // %
+}
+export interface ResourceMarker {
+  ts: number
+  event: 'start' | 'run.started' | 'run.finished' | 'window.unresponsive' | 'window.responsive' | 'renderer.gone'
+}
+export interface ResourceHistory {
+  points: ResourcePoint[]
+  markers: ResourceMarker[]
+  persistent: boolean
+  uptime: number
+}

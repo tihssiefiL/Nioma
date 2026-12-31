@@ -2395,6 +2395,48 @@ button.danger:hover {
   cursor: pointer;
 }
 
+/* 侧栏「新建」气泡：标题 + 一句说明的选项列表。
+   气泡自带 12/14 的内边距，这里用负外边距让选项的悬停底色贴齐气泡边缘。 */
+.create-popover {
+  display: grid;
+  gap: 2px;
+  min-width: 208px;
+  margin: -6px -8px;
+}
+
+.create-popover-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-body);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.create-popover-item:hover,
+.create-popover-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.create-popover-label {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.create-popover-desc {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 /* 需求分析入口：带文字，免得用户把图标误认成「子会话」。
    头部默认是大写小字，这里要抵消掉。 */
 .projects-header .analysis-entry {
@@ -6313,7 +6355,7 @@ body.is-resizing .workspace {
   .messages .chat-empty { padding-inline: 0; }
 }
 
-.composer-toolbar .ui-button.auto-checks {
+.composer .ui-button.auto-checks {
   flex: none;
   gap: 4px;
   padding: 4px 8px;
@@ -6323,7 +6365,7 @@ body.is-resizing .workspace {
   white-space: nowrap;
   color: var(--text-muted);
 }
-.composer-toolbar .auto-checks.is-on { color: var(--accent); }
+.composer .auto-checks.is-on { color: var(--accent); }
 
 .composer-info {
   display: flex;
@@ -6363,7 +6405,7 @@ body.is-resizing .workspace {
 }
 .composer-toolbar { flex-wrap: wrap; }
 .composer-toolbar .auto-mode-chip:not(.is-on),
-.composer-toolbar .ui-button.auto-checks { border-color: transparent; }
+.composer .ui-button.auto-checks { border-color: transparent; }
 .composer-meta .model-picker { min-width: 56px; }
 .composer-meta:not(:has(.turn-actions)) {
   flex: 1 1 216px;
@@ -6378,8 +6420,8 @@ body.is-resizing .workspace {
 @container composer (max-width: 620px) {
   .composer-meta:not(:has(.turn-actions)) { flex-basis: 140px; }
   .composer-meta .context-meter-label { display: none; }
-  .composer-toolbar .auto-checks span { display: none; }
-  .composer-toolbar .ui-button.auto-checks { padding-inline: 6px; }
+  .composer .auto-checks span { display: none; }
+  .composer .ui-button.auto-checks { padding-inline: 6px; }
 }
 
 @container composer (max-width: 500px) {
@@ -16182,6 +16224,19 @@ body.is-resizing .workspace {
 
 .data-security .settings-block {
   margin-top: 0;
+}
+
+/* 按钮文字保持单行，按钮本身不参与压缩：
+   输入行里的按钮（如「选择备份文件」）会被 100% 宽度的输入框挤到只剩一两个字宽，
+   操作行空间不足时整枚按钮换到下一行，而不是把中文标签折成两行。 */
+.data-security .ui-button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.data-security .settings-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .data-security .ds-grid {

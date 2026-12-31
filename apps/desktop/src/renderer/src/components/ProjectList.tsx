@@ -10,6 +10,7 @@ import { useDismissLayer } from '../ui/hooks'
 import { ActionMenuIcon, ArchiveIcon, ChevronRightIcon, FolderIcon, PencilIcon, TrashIcon, UnarchiveIcon } from '../ui/icons'
 import { formatIpcError } from '../lib/ipc-error'
 import { fileManagerLabel } from '../lib/file-manager'
+import { CreatePopover } from './CreatePopover'
 import { ProjectCreateDialog } from './ProjectCreateDialog'
 import { RenameDialog } from './RenameDialog'
 import { WorkspaceRebindDialog } from './WorkspaceRebindDialog'
@@ -329,20 +330,21 @@ export function ProjectList(): React.JSX.Element {
     <section className="projects">
       <header className="projects-header">
         <span>项目</span>
-        <Menu
+        <CreatePopover
           label="新建项目"
-          align="start"
           triggerClassName="projects-add"
           triggerContent={<span aria-hidden="true">＋</span>}
           items={[
             {
               id: 'blank',
               label: '创建空白项目',
+              description: '在默认位置新建一个空项目目录',
               onSelect: () => setCreateOpen(true),
             },
             {
               id: 'folder',
               label: '从已有文件夹创建',
+              description: '选择本地已有文件夹并导入为项目',
               onSelect: () => void addFromFolder(),
             },
           ]}

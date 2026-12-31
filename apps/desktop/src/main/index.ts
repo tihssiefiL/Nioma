@@ -99,6 +99,7 @@ import { WorkerMcpServer } from './services/worker/worker-mcp-server'
 import { WorkerEventStore } from './services/worker/worker-events'
 import { WorkerAuditLog } from './services/worker/worker-audit'
 import { createWorkerInteractionPolicy } from './services/worker/worker-policy'
+import { startResourceMonitor } from './services/resource-monitor'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
 import { registerUpdateIpc } from './ipc/update'
 import { collectDiagnostics } from './services/diagnostics'
@@ -313,6 +314,7 @@ function isExternalUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:')
 }
 
+let markResource: ReturnType<typeof startResourceMonitor> | undefined
 function createWindow(): BrowserWindow {
   // 上次的窗口尺寸与位置在创建时就恢复，而不是等渲染层挂载后再 resize——
   // 那样会先按出厂尺寸画一帧再跳一次。位置先过一道可见性判断：拔掉外接屏之后
@@ -354,9 +356,16 @@ function createWindow(): BrowserWindow {
       sandbox: true,
     },
   })
-  win.on('unresponsive', () => tracePhase('window.unresponsive'))
-  win.on('responsive', () => tracePhase('window.responsive'))
+  win.on('unresponsive', () => {
+    tracePhase('window.unresponsive')
+    markResource?.('window.unresponsive')
+  })
+  win.on('responsive', () => {
+    tracePhase('window.responsive')
+    markResource?.('window.responsive')
+  })
   win.webContents.on('render-process-gone', (_, details) => {
+    markResource?.('renderer.gone')
     tracePhase('renderer.gone.' + details.reason, undefined, { exitCode: details.exitCode })
   })
 
@@ -515,6 +524,10 @@ app.whenReady().then(async () => {
     configureTerminalLogStorage(null)
     startHangLog(__dirname, 'main', app.getVersion())
   }
+  try {
+    markResource = startResourceMonitor(join(__dirname, 'resource-worker.js'),
+      useEncryptedStorage ? undefined : join(configDir, 'logs'), () => runtime.getChildPid())
+  } catch { console.warn('[resources] monitor unavailable') }
   const uiPrefsStore = new UiPrefsStore(
     join(configDir, 'ui.json'),
     useEncryptedStorage ? encryptionExperiment.uiPrefsStorage : undefined,
@@ -1950,6 +1963,7 @@ app.whenReady().then(async () => {
   })
   const handleRuntimeEvent = (event: RuntimeEvent): void => {
     if (event.type === 'run.finished') tracePhase('finished.received', event.runId)
+    if (event.type === 'run.started' || event.type === 'run.finished') markResource?.(event.type)
     runProgress.markRuntimeAlive()
     runProgress.observe(event)
     // 终态进入结算状态机：只有首次接收才向渲染层/队列投递；重复或冲突不再重复投递。

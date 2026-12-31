@@ -120,7 +120,7 @@ export class AgentRuntimeClient {
     }
   }
 
-  /** 本次测试夹具创建的 runtime 进程 pid；仅供严格隔离的 E2E 钩子读取。 */
+  /** 当前 runtime 进程 PID，仅供主进程资源归类和隔离 E2E 钩子读取。 */
   getChildPid(): number | undefined {
     return this.child?.pid
   }

@@ -466,6 +466,8 @@ declare global {
         summary(query: UsageQuery): Promise<UsageSummary>
       }
       diagnostics: {
+        resources(since: number): Promise<import('@nioma/protocol').ResourceHistory>
+        exportResources(): Promise<boolean>
         logs(): Promise<TerminalLogSnapshot>
         openLogs(): Promise<void>
         exportLogs(code: string): Promise<boolean>

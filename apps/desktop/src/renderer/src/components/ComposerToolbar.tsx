@@ -314,6 +314,8 @@ export function ComposerExtensions(props: ComposerOptions): React.JSX.Element {
           onSelect={(expertId) => props.onSelectExpert?.(expertId)}
         />
       ) : null}
+      {/* 自动验收等紧随顾问的入口：与扩展行同一排，而不是挤在工具栏里。 */}
+      {props.children}
     </div>
   )
 }

@@ -1,3 +1,4 @@
+import { ResourceMonitor } from './ResourceMonitor'
 import { InputPerformance } from './InputPerformance'
 import { useEffect, useState } from 'react'
 import type { DiagnosticsReport } from '@nioma/protocol'
@@ -80,6 +81,7 @@ export function DiagnosticsPanel(): React.JSX.Element {
         </div>
       </header>
 
+      <ResourceMonitor />
       {error ? <div className="alert error">{error}</div> : null}
 
       {report ? (

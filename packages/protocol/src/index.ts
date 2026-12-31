@@ -964,3 +964,4 @@ export type {
 } from './data-security'
 
 export * from './pi-sdk'
+export type { ResourceGroup, ResourceValues, ResourcePoint, ResourceMarker, ResourceHistory } from './diagnostics'

@@ -957,10 +957,8 @@ export function ChatComposer({
           <Button variant="ghost" disabled={!canQueue} onClick={() => void steerRef.current()}>追加到本轮</Button>
           <Button disabled={!canQueue} onClick={() => void sendRef.current()}>排队发送 ↵</Button>
         </div>
-      )}>
-      {!childLocked && projectName && <AutoChecks key={draftKey} project={projectName} checks={checks} save={saveChecks} />}
-    </ComposerToolbar>
-  ), [toolbar, canSend, showTurnButtons, canQueue, childLocked, projectName, draftKey, checks, saveChecks])
+      )} />
+  ), [toolbar, canSend, showTurnButtons, canQueue])
 
   // 锁定时用简洁提示替换整个输入区：没有可聚焦的 input、附件入口、工具栏、
   // 发送/排队控件或拖放区；运行中仍保留停止操作，返回入口由上层给出。
@@ -1409,7 +1407,9 @@ export function ChatComposer({
         </ul>
       </Modal>
 
-      <ComposerExtensions {...toolbar} />
+      <ComposerExtensions {...toolbar}>
+        {!childLocked && projectName && <AutoChecks key={draftKey} project={projectName} checks={checks} save={saveChecks} />}
+      </ComposerExtensions>
     </div>
   )
 }
