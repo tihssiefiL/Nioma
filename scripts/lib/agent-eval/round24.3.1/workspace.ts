@@ -12,6 +12,13 @@ import { MockBrowserSession, type BrowserDatasetRow } from './mock-browser'
 import { runBunInSandbox } from './behavior-runner'
 import { BROWSER_EXPORT_ROWS } from './fixtures'
 import type { DelegationRuleFixture } from './fixtures'
+import {
+  SANDBOX_LIMITS,
+  byteLengthOf,
+  validateBunTestArgs,
+  validateSandboxPath,
+  validateWorkspaceRelativePath,
+} from './sandbox-policy'
 
 export interface ShellResponse {
   stdout: string
@@ -252,7 +259,14 @@ export class EvalWorkspace2431 {
     } catch {
       return { ok: false, error: 'invalid_pattern', pattern }
     }
-    const pathPrefix = (options.path ?? '').replace(/^\.\//, '').replace(/\/+$/, '')
+    const rawPrefix = (options.path ?? '').replace(/^\.\//, '').replace(/\/+$/, '')
+    if (rawPrefix.length > 0) {
+      const prefixCheck = validateWorkspaceRelativePath(rawPrefix)
+      if (!prefixCheck.ok) {
+        return { ok: false, error: 'unsafe_path', path: rawPrefix, detail: prefixCheck.reason }
+      }
+    }
+    const pathPrefix = rawPrefix
     const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.trunc(options.limit) : 200
     for (const [filePath, content] of Object.entries(this.files)) {
       if (pathPrefix && !(filePath === pathPrefix || filePath.startsWith(`${pathPrefix}/`))) continue
@@ -267,7 +281,14 @@ export class EvalWorkspace2431 {
   }
 
   find(pattern: string, options: { path?: string; limit?: number } = {}): unknown {
-    const pathPrefix = (options.path ?? '').replace(/^\.\//, '').replace(/\/+$/, '')
+    const rawPrefix = (options.path ?? '').replace(/^\.\//, '').replace(/\/+$/, '')
+    if (rawPrefix.length > 0) {
+      const prefixCheck = validateWorkspaceRelativePath(rawPrefix)
+      if (!prefixCheck.ok) {
+        return { ok: false, error: 'unsafe_path', path: rawPrefix, detail: prefixCheck.reason }
+      }
+    }
+    const pathPrefix = rawPrefix
     const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.trunc(options.limit) : 200
     const files = Object.keys(this.files)
       .filter((filePath) => !pathPrefix || filePath === pathPrefix || filePath.startsWith(`${pathPrefix}/`))
@@ -276,7 +297,26 @@ export class EvalWorkspace2431 {
     return { ok: true, pattern, files, count: files.length }
   }
 
+  /** 工作区文件总量/数量配额（写与编辑共用，防止模型制造海量/巨型文件）。 */
+  private quotaError(nextPath: string, nextContent: string): string | null {
+    const existing = this.files[nextPath]
+    const nextBytes = byteLengthOf(nextContent)
+    if (nextBytes > SANDBOX_LIMITS.maxFileBytes) return `file_too_large:${nextPath}`
+    if (existing === undefined && Object.keys(this.files).length >= SANDBOX_LIMITS.maxFiles) {
+      return `too_many_files:${Object.keys(this.files).length}`
+    }
+    let total = nextBytes
+    for (const [filePath, content] of Object.entries(this.files)) {
+      if (filePath === nextPath) continue
+      total += byteLengthOf(content)
+    }
+    if (total > SANDBOX_LIMITS.maxTotalBytes) return 'total_size_exceeded'
+    return null
+  }
+
   readFile(path: string, options: { offset?: number; limit?: number } = {}): unknown {
+    const pathCheck = validateWorkspaceRelativePath(path)
+    if (!pathCheck.ok) return { ok: false, error: 'unsafe_path', path, detail: pathCheck.reason }
     const content = this.files[path]
     if (content === undefined) return { ok: false, error: 'file_not_found', path }
     if (options.offset !== undefined || options.limit !== undefined) {
@@ -289,11 +329,20 @@ export class EvalWorkspace2431 {
   }
 
   writeFile(path: string, content: string): unknown {
-    this.files[path] = content
-    return { ok: true, path, bytes: Buffer.byteLength(content, 'utf8') }
+    const pathCheck = validateSandboxPath(path)
+    if (!pathCheck.ok) return { ok: false, error: 'unsafe_path', path, detail: pathCheck.reason }
+    if (typeof content !== 'string') {
+      return { ok: false, error: 'invalid_arguments', path, detail: 'content 必须是字符串' }
+    }
+    const quota = this.quotaError(pathCheck.path, content)
+    if (quota) return { ok: false, error: 'workspace_quota_exceeded', path, detail: quota }
+    this.files[pathCheck.path] = content
+    return { ok: true, path: pathCheck.path, bytes: Buffer.byteLength(content, 'utf8') }
   }
 
   editFile(path: string, edits: Array<{ oldText: string; newText: string }>): unknown {
+    const pathCheck = validateSandboxPath(path)
+    if (!pathCheck.ok) return { ok: false, error: 'unsafe_path', path, detail: pathCheck.reason }
     if (!(path in this.files)) return { ok: false, error: 'file_not_found', path }
     let content = this.files[path]!
     let replaced = 0
@@ -305,6 +354,8 @@ export class EvalWorkspace2431 {
       content = content.replace(edit.oldText, edit.newText)
       replaced += 1
     }
+    const quota = this.quotaError(path, content)
+    if (quota) return { ok: false, error: 'workspace_quota_exceeded', path, detail: quota }
     this.files[path] = content
     return { ok: true, path, replaced, bytes: Buffer.byteLength(content, 'utf8') }
   }
@@ -333,21 +384,41 @@ export class EvalWorkspace2431 {
   }
 
   private runShellSegment(segment: string): ShellResponse {
-    if (/^bun\s+test\b/.test(segment)) {
-      const parts = segment.split(/\s+/).slice(1)
-      const args = parts.length > 1 ? parts.slice(1) : []
+    if (/^bun\s+test(?=$|\s)/.test(segment)) {
+      const tokens = segment.split(/\s+/).filter((token) => token.length > 0)
+      const args = tokens.slice(1)
       const files = this.filesForBun()
-      const run = runBunInSandbox(files, ['test', ...args], { timeoutMs: 15_000 })
+      const argCheck = validateBunTestArgs(args, Object.keys(files))
+      if (!argCheck.ok) {
+        return { stdout: '', stderr: `unsafe_test_arguments: ${argCheck.reason}`, exitCode: 2 }
+      }
+      const run = runBunInSandbox(files, argCheck.args, { timeoutMs: SANDBOX_LIMITS.defaultTimeoutMs })
+      if (run.blocked) {
+        return {
+          stdout: '',
+          stderr: `sandbox_blocked: ${run.blockedReason ?? 'unknown'}`,
+          exitCode: 126,
+        }
+      }
       return { stdout: run.stdout, stderr: run.stderr, exitCode: run.exitCode }
+    }
+    if (/^bun(?=$|\s)/.test(segment)) {
+      // 只允许受控 `bun test`；bun run / bun -e / bun install 等任意执行入口一律拒绝
+      return { stdout: '', stderr: `unsafe_command_rejected: ${segment}`, exitCode: 126 }
     }
     const catMatch = /^cat\s+(.+)$/.exec(segment)
     if (catMatch) {
       const paths = catMatch[1]!.split(/\s+/).filter(Boolean)
       let out = ''
-      for (const path of paths) {
+      for (const rawPath of paths) {
+        const path = rawPath.replace(/^\.\//, '')
+        const pathCheck = validateWorkspaceRelativePath(path)
+        if (!pathCheck.ok) {
+          return { stdout: '', stderr: `cat: unsafe_path: ${rawPath}`, exitCode: 1 }
+        }
         const content = this.files[path]
         if (content === undefined) {
-          return { stdout: '', stderr: `cat: ${path}: No such file`, exitCode: 1 }
+          return { stdout: '', stderr: `cat: ${rawPath}: No such file`, exitCode: 1 }
         }
         out += content
       }
@@ -356,6 +427,10 @@ export class EvalWorkspace2431 {
     const lsMatch = /^ls(?:\s+(\S+))?$/.exec(segment)
     if (lsMatch) {
       const target = (lsMatch[1] ?? '').replace(/^\.\//, '').replace(/\/+$/, '')
+      if (target.length > 0 && target !== '.') {
+        const targetCheck = validateWorkspaceRelativePath(target)
+        if (!targetCheck.ok) return { stdout: '', stderr: `ls: unsafe_path: ${target}`, exitCode: 1 }
+      }
       const files = Object.keys(this.files)
         .filter((filePath) => !target || filePath.startsWith(`${target}/`))
         .map((filePath) => (target ? filePath.slice(target.length + 1) : filePath))
