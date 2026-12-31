@@ -21,16 +21,22 @@ import { WebContentsView, type BrowserWindow, type Session, type WebContents } f
 import {
   describeError,
   PAGE_LIMITS,
+  PAGE_SUMMARY_LIMITS,
   type PageActInput,
+  type PageActResult,
   type PageBox,
   type PageElement,
+  type PageElementIdentity,
   type PageExtractInput,
   type PageExtractResult,
   type PageFindQuery,
   type PageObservation,
   type PageOpenInput,
+  type PageOpenResult,
   type PageScreenshotResult,
   type PageState,
+  type PageStateChange,
+  type PageSummary,
   type PageViewport,
   type PickedElement,
   type PageViewLayout,
@@ -109,6 +115,10 @@ interface PageRecord {
   url: string
   title: string
   loading: boolean
+  /** 文档导航序号：任何 will-navigate / did-navigate / in-page 路由都会递增。 */
+  navSeq: number
+  /** 上一次快照里的元素身份（不含 ref），用于报告操作前后的元素变化。 */
+  lastElements: PageElementIdentity[]
   viewport: PageViewport
   /** 串行队列：CDP 命令不能交错。 */
   queue: Promise<unknown>
@@ -276,7 +286,7 @@ export class PageSessionService {
   }
 
   /** 打开页面：同一会话里每次打开是一个新标签；地址已开则切过去。 */
-  async open(sessionId: string, input: PageOpenInput): Promise<PageState> {
+  async open(sessionId: string, input: PageOpenInput): Promise<PageOpenResult> {
     this.assertAlive()
     if (Boolean(input.url) === Boolean(input.path)) {
       throw new Error('page_open 需要 url 或 path 之一，且只能传一个。')
@@ -297,7 +307,7 @@ export class PageSessionService {
       session.activePageId = existingTab.pageId
       this.bumpFocusToken(sessionId)
       this.emitState(sessionId)
-      return this.state(existingTab)
+      return this.run(existingTab, () => this.openResult(existingTab, true))
     }
 
     const record = this.createRecord(sessionId, viewport)
@@ -328,7 +338,21 @@ export class PageSessionService {
     record.lastError = null
     this.bumpFocusToken(sessionId)
     this.emitState(sessionId)
-    return this.state(record)
+    return this.run(record, () => this.openResult(record, false))
+  }
+
+  /** page_open 的返回：状态 + 打开后立即采集的轻量摘要（ref 属于返回代际）。 */
+  private async openResult(record: PageRecord, reusedTab: boolean): Promise<PageOpenResult> {
+    const summary = await this.buildSummary(record)
+    return {
+      pageId: record.pageId,
+      url: summary.url,
+      title: summary.title,
+      generation: summary.generation,
+      loading: summary.loading,
+      summary,
+      reusedTab,
+    }
   }
 
   private bumpFocusToken(sessionId: string): number {
@@ -347,48 +371,183 @@ export class PageSessionService {
   async observe(sessionId: string, maxElements?: number): Promise<PageObservation> {
     const record = this.require(sessionId)
     const limit = resolveObserveMaxElements(maxElements)
-    return this.run(record, async () => {
-      const depth = limit > PAGE_LIMITS.observeElements ? 16 : 8
-      const response = await this.cdp<{ nodes?: unknown }>(
+    return this.run(record, async () => this.snapshot(record, limit))
+  }
+
+  /**
+   * 采集一次观察：递增代际、重建 ref 表，并记住本轮元素身份用于差异比较。
+   * 所有观察/摘要都走这里，ref 与代际语义只在这一处产生。
+   */
+  private async snapshot(record: PageRecord, limit: number): Promise<PageObservation> {
+    const depth = limit > PAGE_LIMITS.observeElements ? 16 : 8
+    const response = await this.cdp<{ nodes?: unknown }>(
+      record,
+      'Accessibility.getFullAXTree',
+      { depth },
+      OBSERVE_TIMEOUT_MS,
+    )
+    const candidates = []
+    for (const node of Array.isArray(response.nodes) ? response.nodes : []) {
+      const candidate = readAxCandidate(node)
+      if (candidate) candidates.push(candidate)
+    }
+
+    const { selected, counts } = prioritizePageCandidates(candidates, limit)
+    record.generation += 1
+    record.refs.clear()
+
+    const elements: PageElement[] = selected.map((candidate, index) => {
+      const ref = `r${record.generation}-${index + 1}`
+      record.refs.set(ref, {
+        backendNodeId: candidate.backendNodeId,
+        generation: record.generation,
+        label: candidate.name ? `${candidate.role}「${candidate.name.slice(0, 80)}」` : candidate.role,
+        editable: candidate.editable,
+      })
+      return candidate.editable
+        ? { ref, role: candidate.role, name: candidate.name, editable: true }
+        : { ref, role: candidate.role, name: candidate.name }
+    })
+
+    this.syncState(record)
+    record.lastElements = elements.map((element) => ({ role: element.role, name: element.name }))
+    return {
+      pageId: record.pageId,
+      url: record.url,
+      title: record.title,
+      generation: record.generation,
+      elements,
+      truncated: counts.candidates > elements.length,
+      counts,
+    }
+  }
+
+  /**
+   * 轻量页面摘要：有界元素 + 有界可见文本。
+   *
+   * 注意：摘要内部会做一次观察，因此会把代际推进到新值；返回的 ref 与新代际一致。
+   * 调用方拿到摘要后应使用摘要里的 generation，而不是观察前的值。
+   */
+  private async buildSummary(
+    record: PageRecord,
+    maxElements: number = PAGE_SUMMARY_LIMITS.elements,
+  ): Promise<PageSummary> {
+    const observation = await this.snapshot(
+      record,
+      Math.max(1, Math.min(maxElements, PAGE_SUMMARY_LIMITS.elements)),
+    )
+    let raw = ''
+    try {
+      raw = await this.evaluate<string>(
         record,
-        'Accessibility.getFullAXTree',
-        { depth },
+        '(() => (document.body && typeof document.body.innerText === "string") ? document.body.innerText : "")()',
         OBSERVE_TIMEOUT_MS,
       )
-      const candidates = []
-      for (const node of Array.isArray(response.nodes) ? response.nodes : []) {
-        const candidate = readAxCandidate(node)
-        if (candidate) candidates.push(candidate)
-      }
+    } catch {
+      raw = ''
+    }
+    const text = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : ''
+    const textTruncated = text.length > PAGE_SUMMARY_LIMITS.textChars
+    const clipped = textTruncated ? text.slice(0, PAGE_SUMMARY_LIMITS.textChars) : text
+    const elements = observation.elements.map((element) =>
+      element.name.length > PAGE_SUMMARY_LIMITS.nameChars
+        ? { ...element, name: `${element.name.slice(0, PAGE_SUMMARY_LIMITS.nameChars)}…` }
+        : element,
+    )
+    const notes: string[] = []
+    if (observation.truncated) notes.push('元素列表已截断，找具体元素用 page_find 或 page_observe')
+    if (textTruncated) notes.push('可见文本已截断，完整内容用 page_extract')
+    return {
+      pageId: observation.pageId,
+      url: observation.url,
+      title: observation.title,
+      generation: observation.generation,
+      loading: record.loading,
+      elements,
+      truncated: observation.truncated,
+      counts: observation.counts,
+      text: clipped,
+      textTruncated,
+      textLength: text.length,
+      ...(notes.length > 0 ? { note: notes.join('；') } : {}),
+    }
+  }
 
-      const { selected, counts } = prioritizePageCandidates(candidates, limit)
-      record.generation += 1
-      record.refs.clear()
-
-      const elements: PageElement[] = selected.map((candidate, index) => {
-        const ref = `r${record.generation}-${index + 1}`
-        record.refs.set(ref, {
-          backendNodeId: candidate.backendNodeId,
-          generation: record.generation,
-          label: candidate.name ? `${candidate.role}「${candidate.name.slice(0, 80)}」` : candidate.role,
-          editable: candidate.editable,
-        })
-        return candidate.editable
-          ? { ref, role: candidate.role, name: candidate.name, editable: true }
-          : { ref, role: candidate.role, name: candidate.name }
+  /** 操作后等待界面稳定：加载事件与同步 DOM 更新落地（有界，不无限等待）。 */
+  private async settleAfterAction(record: PageRecord): Promise<void> {
+    if (record.loading) {
+      await new Promise<void>((resolve) => {
+        const contents = record.view.webContents
+        let done = false
+        const finish = (): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          contents.removeListener('did-stop-loading', finish)
+          resolve()
+        }
+        const timer = setTimeout(finish, PAGE_SUMMARY_LIMITS.settleMs)
+        contents.once('did-stop-loading', finish)
+        if (contents.isDestroyed()) finish()
       })
+      return
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 120))
+  }
 
-      this.syncState(record)
-      return {
-        pageId: record.pageId,
-        url: record.url,
-        title: record.title,
-        generation: record.generation,
-        elements,
-        truncated: counts.candidates > elements.length,
-        counts,
+  /** 页面是否仍在异步处理：加载中 / readyState 未完成 / aria-busy / progressbar。 */
+  private async detectPending(record: PageRecord): Promise<boolean> {
+    if (record.loading) return true
+    try {
+      const busy = await this.evaluate<boolean>(
+        record,
+        `(() => {
+          if (document.readyState !== 'complete') return true;
+          if (document.querySelector('[aria-busy="true"], [role="progressbar"]')) return true;
+          return false;
+        })()`,
+        OBSERVE_TIMEOUT_MS,
+      )
+      return busy === true
+    } catch {
+      return true
+    }
+  }
+
+  /** 对比操作前后的元素身份（多重集合），用于报告新增/消失的重要元素。 */
+  private diffElements(
+    before: PageElementIdentity[],
+    after: PageElementIdentity[],
+    limit = 20,
+  ): { added: PageElementIdentity[]; removed: PageElementIdentity[]; truncated: boolean } {
+    const keyOf = (item: PageElementIdentity): string => `${item.role}\u0000${item.name}`
+    const beforeCounts = new Map<string, number>()
+    for (const item of before) beforeCounts.set(keyOf(item), (beforeCounts.get(keyOf(item)) ?? 0) + 1)
+    const added: PageElementIdentity[] = []
+    let addedTotal = 0
+    const afterCounts = new Map<string, number>()
+    for (const item of after) {
+      const key = keyOf(item)
+      const seen = (afterCounts.get(key) ?? 0) + 1
+      afterCounts.set(key, seen)
+      if (seen > (beforeCounts.get(key) ?? 0)) {
+        addedTotal += 1
+        if (added.length < limit) added.push(item)
       }
-    })
+    }
+    const removed: PageElementIdentity[] = []
+    let removedTotal = 0
+    const beforeSeen = new Map<string, number>()
+    for (const item of before) {
+      const key = keyOf(item)
+      const seen = (beforeSeen.get(key) ?? 0) + 1
+      beforeSeen.set(key, seen)
+      if (seen > (afterCounts.get(key) ?? 0)) {
+        removedTotal += 1
+        if (removed.length < limit) removed.push(item)
+      }
+    }
+    return { added, removed, truncated: addedTotal > limit || removedTotal > limit }
   }
 
   async find(sessionId: string, query: PageFindQuery): Promise<PageObservation> {
@@ -446,9 +605,13 @@ export class PageSessionService {
     })
   }
 
-  async act(sessionId: string, input: PageActInput): Promise<PageState> {
+  async act(sessionId: string, input: PageActInput): Promise<PageActResult> {
     const record = this.require(sessionId)
     return this.run(record, async () => {
+      const generationBefore = record.generation
+      const urlBefore = record.url
+      const navSeqBefore = record.navSeq
+      const previous = [...record.lastElements]
       switch (input.action) {
         case 'click':
           await this.click(record, input)
@@ -469,8 +632,26 @@ export class PageSessionService {
           await this.select(record, input)
           break
       }
+      await this.settleAfterAction(record)
+      const pending = await this.detectPending(record)
+      const summary = await this.buildSummary(record)
+      const change: PageStateChange = {
+        navigated: record.navSeq !== navSeqBefore || summary.url !== urlBefore,
+        ...this.diffElements(previous, record.lastElements),
+      }
       this.syncState(record)
-      return this.state(record)
+      return {
+        pageId: record.pageId,
+        url: summary.url,
+        title: summary.title,
+        generation: summary.generation,
+        loading: summary.loading,
+        action: input.action,
+        generationBefore,
+        change,
+        summary,
+        pending,
+      }
     })
   }
 
@@ -480,6 +661,8 @@ export class PageSessionService {
     const maxChars = clampExtractChars(input.maxChars)
 
     return this.run(record, async () => {
+      const baseline = { generation: record.generation, url: record.url }
+      let result: PageExtractResult
       if (input.mode === 'box') {
         const box = await this.evaluate<PageBox | null>(record, `(() => {
           const el = document.querySelector(${jsString(selector)});
@@ -488,10 +671,8 @@ export class PageSessionService {
           return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
         })()`)
         if (!box) throw new Error(describeError('PAGE_TARGET_MISSING', selector))
-        return { pageId: record.pageId, url: record.url, mode: 'box', selector, box }
-      }
-
-      if (input.mode === 'style') {
+        result = { pageId: record.pageId, url: record.url, mode: 'box', selector, box }
+      } else if (input.mode === 'style') {
         const properties = (input.properties ?? DEFAULT_STYLE_PROPERTIES)
           .map((property) => property.trim())
           .filter(Boolean)
@@ -507,27 +688,100 @@ export class PageSessionService {
           return out;
         })()`)
         if (!styles) throw new Error(describeError('PAGE_TARGET_MISSING', selector))
-        return { pageId: record.pageId, url: record.url, mode: 'style', selector, styles }
+        result = { pageId: record.pageId, url: record.url, mode: 'style', selector, styles }
+      } else {
+        const raw = input.mode === 'markdown'
+          ? await this.evaluate<string | null>(record, markdownExpression(selector))
+          : await this.evaluate<string | null>(record, `(() => {
+              const el = document.querySelector(${jsString(selector)});
+              return el ? el.innerText : null;
+            })()`)
+        if (raw === null) throw new Error(describeError('PAGE_TARGET_MISSING', selector))
+        const truncated = raw.length > maxChars
+        result = {
+          pageId: record.pageId,
+          url: record.url,
+          mode: input.mode,
+          selector,
+          text: truncated ? raw.slice(0, maxChars) : raw,
+          truncated,
+        }
       }
+      const withGeneration: PageExtractResult = { ...result, generation: baseline.generation }
+      if (input.screenshot !== true) {
+        return { ...withGeneration, consistency: 'screenshot_not_requested' }
+      }
+      return this.attachScreenshot(record, withGeneration, sessionId, baseline)
+    })
+  }
 
-      const raw = input.mode === 'markdown'
-        ? await this.evaluate<string | null>(record, markdownExpression(selector))
-        : await this.evaluate<string | null>(record, `(() => {
-            const el = document.querySelector(${jsString(selector)});
-            return el ? el.innerText : null;
-          })()`)
-
-      if (raw === null) throw new Error(describeError('PAGE_TARGET_MISSING', selector))
-      const truncated = raw.length > maxChars
+  /**
+   * 同一次调用里附带截图：只在页面状态与提取内容一致时返回截图。
+   * 截图失败时保留已提取的文本，并给出可读原因（部分成功）。
+   */
+  private async attachScreenshot(
+    record: PageRecord,
+    result: PageExtractResult,
+    sessionId: string,
+    baseline: { generation: number; url: string },
+  ): Promise<PageExtractResult> {
+    const deadline = Date.now() + PAGE_SUMMARY_LIMITS.screenshotReadyMs
+    while (record.loading && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 60))
+    }
+    const stillLoading = record.loading
+    const stillBusy = !stillLoading && (await this.detectPending(record))
+    if (stillLoading || stillBusy) {
       return {
+        ...result,
+        consistency: 'skipped_loading',
+        screenshotError: stillLoading
+          ? '页面仍在加载，未截取画面（加载中的截图不作为最终结果）；等待加载完成后可重试'
+          : '页面仍在异步处理中（加载态/进度条），未截取画面；请用 page_wait 等待结果出现后再截图',
+      }
+    }
+    try {
+      const buffer = await this.capturePng(record)
+      const size = pngSize(buffer)
+      if (!size) throw new Error(describeError('PAGE_SCREENSHOT_EMPTY'))
+      if (buffer.byteLength > PAGE_LIMITS.screenshotBytes) {
+        throw new Error(
+          describeError(
+            'PAGE_OUTPUT_TOO_LARGE',
+            `截图 ${Math.round(buffer.byteLength / 1024)}KB 超过上限，请缩小视口或只用文本结果`,
+          ),
+        )
+      }
+      const consistent =
+        record.generation === baseline.generation &&
+        record.url === baseline.url &&
+        result.url === baseline.url
+      if (!consistent) {
+        return {
+          ...result,
+          consistency: 'state_changed',
+          screenshotError: '截图期间页面状态发生变化，未采用该截图；文本结果仍然有效，可重新提取',
+        }
+      }
+      const file = this.screenshotSaver?.(sessionId, buffer)
+      const shot: PageScreenshotResult = {
         pageId: record.pageId,
         url: record.url,
-        mode: input.mode,
-        selector,
-        text: truncated ? raw.slice(0, maxChars) : raw,
-        truncated,
+        mimeType: 'image/png',
+        base64: buffer.toString('base64'),
+        bytes: buffer.byteLength,
+        width: size.width,
+        height: size.height,
+        ...(file ? { file } : {}),
       }
-    })
+      return { ...result, screenshot: shot, consistency: 'same_state' }
+    } catch (error) {
+      return {
+        ...result,
+        consistency: 'screenshot_failed',
+        screenshotError: `截图失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
   }
 
   async screenshot(sessionId: string): Promise<PageScreenshotResult> {
@@ -571,12 +825,84 @@ export class PageSessionService {
       while (Date.now() - startedAt <= limit) {
         const matched = await this.evaluate<boolean>(record, expression)
         if (matched === true) {
-          return { pageId: record.pageId, url: record.url, matched: true, waitedMs: Date.now() - startedAt }
+          const evidence = await this.waitEvidence(record, condition)
+          const summary = await this.buildSummary(record)
+          return {
+            pageId: record.pageId,
+            url: summary.url,
+            matched: true,
+            waitedMs: Date.now() - startedAt,
+            condition,
+            generation: summary.generation,
+            loading: summary.loading,
+            evidence,
+            summary,
+            timedOut: false,
+          }
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 250))
       }
-      return { pageId: record.pageId, url: record.url, matched: false, waitedMs: Date.now() - startedAt }
+      const waitedMs = Date.now() - startedAt
+      let evidence = ''
+      try {
+        const raw = await this.evaluate<string>(
+          record,
+          '(() => (document.body && document.body.innerText) ? document.body.innerText.replace(/\\s+/g, " ").trim() : "")()',
+          OBSERVE_TIMEOUT_MS,
+        )
+        evidence = typeof raw === 'string' ? raw.slice(0, 200) : ''
+      } catch {
+        evidence = ''
+      }
+      this.syncState(record)
+      return {
+        pageId: record.pageId,
+        url: record.url,
+        matched: false,
+        waitedMs,
+        condition,
+        generation: record.generation,
+        loading: record.loading,
+        evidence,
+        timedOut: true,
+        error: `等待 ${limit}ms 后条件「${condition.value}」仍未满足`,
+      }
     })
+  }
+
+  /** 满足等待条件的证据（命中文本片段 / 当前地址 / 命中元素描述），有界。 */
+  private async waitEvidence(record: PageRecord, condition: PageWaitCondition): Promise<string> {
+    try {
+      if (condition.kind === 'url') {
+        return `当前地址 ${record.url} 包含「${condition.value}」`
+      }
+      if (condition.kind === 'text') {
+        const raw = await this.evaluate<string>(
+          record,
+          '(() => (document.body && document.body.innerText) ? document.body.innerText.replace(/\\s+/g, " ").trim() : "")()',
+          OBSERVE_TIMEOUT_MS,
+        )
+        const text = typeof raw === 'string' ? raw : ''
+        const index = text.indexOf(condition.value)
+        if (index < 0) return `页面可见文本包含「${condition.value}」`
+        const from = Math.max(0, index - 60)
+        const to = Math.min(text.length, index + condition.value.length + 60)
+        return `命中文本：…${text.slice(from, to)}…`
+      }
+      const descriptor = await this.evaluate<string>(
+        record,
+        `(() => {
+          const el = document.querySelector(${jsString(condition.value)});
+          if (!el) return '';
+          const text = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+          return el.tagName.toLowerCase() + (text ? '：' + text : '');
+        })()`,
+        OBSERVE_TIMEOUT_MS,
+      )
+      return descriptor ? `选择器命中元素 ${descriptor}` : `选择器 ${condition.value} 已命中`
+    } catch {
+      return `条件「${condition.value}」已满足`
+    }
   }
 
   async evaluateScript(sessionId: string, script: string): Promise<{ pageId: string; url: string; result: unknown }> {
@@ -952,6 +1278,8 @@ export class PageSessionService {
       url: 'about:blank',
       title: '',
       loading: false,
+      navSeq: 0,
+      lastElements: [],
       viewport,
       queue: Promise.resolve(),
       createdAt: Date.now(),
@@ -967,6 +1295,7 @@ export class PageSessionService {
   private wireContents(record: PageRecord, contents: WebContents): void {
     contents.on('will-navigate', (event, url) => {
       // 校验前先让旧 ref 失效：跨文档跳转后坐标一定变了。
+      record.navSeq += 1
       this.invalidate(record)
       if (!isAllowedPageNavigation(url) && !url.startsWith('nioma-page://')) {
         event.preventDefault()
@@ -978,12 +1307,14 @@ export class PageSessionService {
     // 找到 record 后按 sessionId 推状态：渲染层的地址栏与 Tab 标签靠它更新。
     const sessionIdOf = (): string => record.sessionId
     contents.on('did-navigate', (_event, url) => {
+      record.navSeq += 1
       this.invalidate(record)
       record.url = url
       this.syncState(record)
       this.emitState(sessionIdOf())
     })
     contents.on('did-navigate-in-page', (_event, url) => {
+      record.navSeq += 1
       this.invalidate(record)
       record.url = url
       this.syncState(record)
@@ -1264,22 +1595,38 @@ export class PageSessionService {
       const target = this.resolveRef(record, input.ref)
       if (!target.editable) throw new Error(describeError('PAGE_TARGET_NOT_EDITABLE', target.label))
       await this.cdp(record, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendNodeId })
-      await this.cdp(record, 'DOM.focus', { backendNodeId: target.backendNodeId })
-      await this.cdp(record, 'Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: 'a',
-        code: 'KeyA',
-        modifiers: SELECT_ALL_MODIFIER,
-        windowsVirtualKeyCode: 65,
+      // 与 selector 路径一致：整段替换（受控输入走原生 setter + input/change 事件），
+      // 不依赖快捷键全选是否在隐藏窗口/非焦点状态下生效。
+      const resolved = await this.cdp<{ object?: { objectId?: string } }>(record, 'DOM.resolveNode', {
+        backendNodeId: target.backendNodeId,
       })
-      await this.cdp(record, 'Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: 'a',
-        code: 'KeyA',
-        modifiers: SELECT_ALL_MODIFIER,
-        windowsVirtualKeyCode: 65,
-      })
-      await this.cdp(record, 'Input.insertText', { text })
+      const objectId = resolved.object?.objectId
+      if (!objectId) throw new Error(describeError('PAGE_TARGET_MISSING', input.ref))
+      const fillScript = `function (value) {
+        const el = this;
+        el.focus();
+        if (el.isContentEditable) {
+          el.textContent = value;
+        } else {
+          const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+          if (setter) setter.call(el, value); else el.value = value;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }`
+      const response = await this.cdp<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+        record,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: fillScript,
+          arguments: [{ value: text }],
+          returnByValue: true,
+        },
+      )
+      if (response.result?.value !== true) throw new Error(describeError('PAGE_TARGET_MISSING', input.ref))
       return
     }
 
@@ -1337,26 +1684,57 @@ export class PageSessionService {
   }
 
   private async select(record: PageRecord, input: PageActInput): Promise<void> {
-    const selector = this.requireSelector(input.selector)
     const option = input.option
     if (!option || (option.value === undefined && option.label === undefined && option.index === undefined)) {
       throw new Error('select 需要 option.value / label / index 之一。')
     }
-    const selected = await this.evaluate<boolean>(record, `(() => {
-      const el = document.querySelector(${jsString(selector)});
-      if (!el || !(el instanceof HTMLSelectElement)) return false;
-      const value = ${option.value === undefined ? 'null' : jsString(option.value)};
-      const label = ${option.label === undefined ? 'null' : jsString(option.label)};
-      const index = ${option.index === undefined ? 'null' : String(option.index)};
+    const optionValue = {
+      value: option.value === undefined ? null : option.value,
+      label: option.label === undefined ? null : option.label,
+      index: option.index === undefined ? null : option.index,
+    }
+    const optionLiteral = JSON.stringify(optionValue)
+    // 注意用普通函数：Runtime.callFunctionOn 的 this 是目标节点对象。
+    const applyScript = `function (opt) {
+      const el = this;
+      if (!(el instanceof HTMLSelectElement)) return false;
       let target = null;
-      if (value !== null) target = Array.from(el.options).find((item) => item.value === value) ?? null;
-      if (!target && label !== null) target = Array.from(el.options).find((item) => item.text.trim() === label) ?? null;
-      if (!target && index !== null) target = el.options[index] ?? null;
+      if (opt.value !== null) target = Array.from(el.options).find((item) => item.value === opt.value) ?? null;
+      if (!target && opt.label !== null) target = Array.from(el.options).find((item) => item.text.trim() === opt.label) ?? null;
+      if (!target && opt.index !== null) target = el.options[opt.index] ?? null;
       if (!target) return false;
       el.value = target.value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
+    }`
+    if (input.ref) {
+      // 与 mock/真实契约对齐：select 也应支持 ref（之前只认 selector，ref 调用会报缺参数）。
+      const target = this.resolveRef(record, input.ref)
+      await this.cdp(record, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: target.backendNodeId })
+      const resolved = await this.cdp<{ object?: { objectId?: string } }>(record, 'DOM.resolveNode', {
+        backendNodeId: target.backendNodeId,
+      })
+      const objectId = resolved.object?.objectId
+      if (!objectId) throw new Error(describeError('PAGE_TARGET_MISSING', input.ref))
+      const response = await this.cdp<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+        record,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          functionDeclaration: applyScript,
+          arguments: [{ value: optionValue }],
+          returnByValue: true,
+        },
+      )
+      if (response.result?.value !== true) throw new Error(describeError('PAGE_TARGET_MISSING', input.ref))
+      return
+    }
+    const selector = this.requireSelector(input.selector)
+    const selected = await this.evaluate<boolean>(record, `(() => {
+      const el = document.querySelector(${jsString(selector)});
+      if (!el) return false;
+      return (${applyScript}).call(el, ${optionLiteral});
     })()`)
     if (!selected) throw new Error(describeError('PAGE_TARGET_MISSING', selector))
   }

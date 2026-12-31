@@ -35,6 +35,25 @@ export const PAGE_LIMITS = {
   scrollDelta: 50_000,
 } as const
 
+/**
+ * 轻量页面摘要预算（Round 24.3.7）。
+ *
+ * page_open / page_act / page_wait 直接返回摘要，模型不必为「看一眼当前状态」再发一次
+ * page_observe。摘要永远有界：元素数、单元素名、可见文本长度都在这里封顶，截断时显式说明。
+ */
+export const PAGE_SUMMARY_LIMITS = {
+  /** 摘要列出的元素上限（可交互优先）。 */
+  elements: 40,
+  /** 摘要里单个元素名截断字符数。 */
+  nameChars: 80,
+  /** 摘要里的可见文本上限字符数。 */
+  textChars: 600,
+  /** 操作后等待界面稳定的上限（毫秒）。 */
+  settleMs: 400,
+  /** 提取时等待加载结束的上限（毫秒）；超过后不截图。 */
+  screenshotReadyMs: 1_500,
+} as const
+
 /** 视口尺寸（CSS 像素）。 */
 export interface PageViewport {
   width: number
@@ -49,6 +68,67 @@ export interface PageState {
   /** 文档代际；导航与重渲染后递增，ref 随之失效。 */
   generation: number
   loading: boolean
+}
+
+/**
+ * 轻量页面摘要：与一次完整观察同构，但元素与文本都有界。
+ *
+ * ref 属于 `generation`；摘要内的元素引用与该代际一致，可以直接用于下一次 page_act。
+ */
+export interface PageSummary {
+  pageId: string
+  url: string
+  title: string
+  generation: number
+  loading: boolean
+  elements: PageElement[]
+  /** 是否因元素预算被截断（完整列表用 page_observe / page_find）。 */
+  truncated: boolean
+  counts: PageObservationCounts
+  /** 有界可见文本摘要（来自 document.body.innerText）。 */
+  text: string
+  textTruncated: boolean
+  /** 页面可见文本总长度；缺省表示未知。 */
+  textLength?: number
+  /** 截断时的后续读取指引。 */
+  note?: string
+}
+
+/** 元素身份（不含 ref），只用于描述前后变化。 */
+export interface PageElementIdentity {
+  role: string
+  name: string
+}
+
+/** 一次操作前后页面元素/导航的变化摘要。 */
+export interface PageStateChange {
+  /** 本次操作是否触发了文档导航（url 变化或跨文档跳转）。 */
+  navigated: boolean
+  /** 相比操作前观察新增的元素。 */
+  added: PageElementIdentity[]
+  /** 相比操作前观察消失的元素。 */
+  removed: PageElementIdentity[]
+  /** 变化列表是否因预算被截断。 */
+  truncated: boolean
+}
+
+/** page_open 的返回：状态 + 打开后立即采集的轻量摘要。 */
+export interface PageOpenResult extends PageState {
+  summary: PageSummary
+  /** 是否复用了已打开的同地址标签。 */
+  reusedTab: boolean
+}
+
+/** page_act 的返回：操作后的状态变化 + 新的元素代号。 */
+export interface PageActResult extends PageState {
+  action: PageActAction
+  /** 操作前的文档代际，便于判断代际是否变化。 */
+  generationBefore: number
+  change: PageStateChange
+  /** 操作后的轻量摘要；其中的 ref 属于返回的 generation。 */
+  summary: PageSummary
+  /** 页面仍在加载或仍有异步处理（如 aria-busy / progressbar）：应 page_wait 而不是重复点击。 */
+  pending: boolean
 }
 
 /** 一个可被模型引用的元素。 */
@@ -117,6 +197,8 @@ export interface PageExtractInput {
   /** mode=style 时限定要读的属性，缺省读一组常用属性。 */
   properties?: string[]
   maxChars?: number
+  /** 同一次调用里顺带截取视口 PNG（与提取内容校验同一页面状态）；默认 false。 */
+  screenshot?: boolean
 }
 
 export interface PageBox {
@@ -139,6 +221,14 @@ export interface PageExtractResult {
   styles?: Record<string, string>
   /** mode=box。 */
   box?: PageBox
+  /** 提取时页面所处的文档代际。 */
+  generation?: number
+  /** 与文本同时请求的截图；仅在一致性校验通过后出现。 */
+  screenshot?: PageScreenshotResult
+  /** 截图失败或与提取状态不一致时的原因（已提取的文本仍然有效）。 */
+  screenshotError?: string
+  /** 本次提取与截图的组合状态。 */
+  consistency?: 'same_state' | 'state_changed' | 'screenshot_failed' | 'skipped_loading' | 'screenshot_not_requested'
 }
 
 export interface PageScreenshotResult {
@@ -167,6 +257,19 @@ export interface PageWaitResult {
   matched: boolean
   /** 等待耗时，便于模型判断是否需要换条件。 */
   waitedMs: number
+  /** 回显本次等待条件。 */
+  condition?: PageWaitCondition
+  /** 条件满足/超时时的文档代际（summary 中的 ref 属于该代际）。 */
+  generation?: number
+  loading?: boolean
+  /** 条件满足的证据（命中文本片段 / 当前地址 / 命中元素描述），有界。 */
+  evidence?: string
+  /** 条件满足后的轻量摘要（仅在 matched 时返回；ref 有效）。 */
+  summary?: PageSummary
+  /** 超时未满足条件。 */
+  timedOut?: boolean
+  /** 等待期间的可读错误说明。 */
+  error?: string
 }
 
 export interface PageFindQuery {

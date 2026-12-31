@@ -109,7 +109,7 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_open: {
     description:
-      '打开页面（新开标签；同地址切已有标签；回到旧页面用 page_tabs）。url/path 二选一：url 支持 http/https（裸域名 https，localhost 按 http）；path 为项目内已授权 HTML 文件或含 index.html 目录。打开后先 page_observe 看结构。',
+      '打开页面（新开标签；同地址切已有标签；回到旧页面用 page_tabs）。url/path 二选一：url 支持 http/https（裸域名 https，localhost 按 http）；path 为项目内已授权 HTML 文件或含 index.html 目录。直接返回当前代际 ref 与文本摘要，可继续 page_act。',
     parameterDescriptions: {
       url: '页面地址；裸域名按 https，localhost 按 http',
       path: '项目内 HTML 文件或含 index.html 的目录（绝对路径，需已授权）',
@@ -127,10 +127,10 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_act: {
     description:
-      '对当前页面执行操作：click/fill/press/hover/scroll/select。优先传 ref（原生输入事件）；ref 失效时改用 selector。fill 为整段替换，不是追加。',
+      '对当前页面执行操作：click/fill/press/hover/scroll/select。优先传 ref（原生输入事件）；ref 失效时改用 selector。返回新代际 ref、变化与异步状态；fill 为整段替换。',
     parameterDescriptions: {
       action: '操作类型',
-      ref: 'page_observe / page_find 返回的引用',
+      ref: 'page_open / page_observe / page_find / page_act 返回的引用',
       selector: 'CSS 选择器兜底',
       text: 'fill 的整段文本',
       key: 'press 键名：Enter / Tab / Escape / ArrowDown 等',
@@ -143,21 +143,22 @@ export const TOOL_COPY_OVERRIDES: Record<string, ToolCopyOverride> = {
   },
   page_extract: {
     description:
-      '从当前页面按选择器取内容：text（innerText）、markdown（保留标题/列表/代码块）、style（getComputedStyle 计算样式，检查样式必须用它，截图不准）、box（视口盒模型）。缺省 selector 为 body。',
+      '从当前页面按选择器取内容：text、markdown、style（getComputedStyle，检查样式必须用它）、box。缺省 selector 为 body。screenshot:true 同时截取当前视口（校验同一页面状态，失败保留文本）。',
     parameterDescriptions: {
       selector: 'CSS 选择器，缺省 body',
       mode: '提取模式',
-      properties: 'mode=style 时限定属性，缺省常用属性集',
+      properties: 'mode=style 时限定属性',
       maxChars: '正文上限，默认 20000',
+      screenshot: '同时截图（同状态校验），默认 false',
     },
   },
   page_screenshot: {
     description:
-      '截取当前页面视口为 PNG。先用 page_observe 看结构，只有需要确认视觉效果时才截图；超过体积上限会报错，此时改用 page_extract。截图同时保存到会话生成目录；向用户展示时回复里提生成文件名即可，不要在 Markdown 里嵌 nioma-media 链接。',
+      '截取当前页面视口为 PNG。需要确认视觉效果或用户要求截图时用；超过体积上限会报错，此时改用 page_extract。截图保存到会话生成目录；向用户展示时回复里提生成文件名即可，不要在 Markdown 里嵌 nioma-media 链接。',
   },
   page_wait: {
     description:
-      '等待页面满足 URL 片段 / 可见文本 / CSS 选择器条件之一，最多 30 秒。SPA 异步渲染时先等待再观察，不要轮询截图。',
+      '等待页面满足 URL 片段 / 可见文本 / CSS 选择器条件之一，最多 30 秒。命中后返回证据、新代际 ref 与文本摘要；超时返回文本片段。异步处理时等待而非重复点击。',
     parameterDescriptions: {
       kind: '条件类型',
       value: 'URL 片段 / 可见文本 / CSS 选择器',

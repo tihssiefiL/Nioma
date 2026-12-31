@@ -107,16 +107,47 @@ export interface MockBrowserOptions {
   datasetRows: BrowserDatasetRow[]
   /** 模拟页面访问权限被拒绝（Round 24.3.5 离线专项用例）。 */
   permissionDenied?: boolean
+  /** 模拟组合提取里的截图失败（Round 24.3.7：文本仍应保留）。 */
+  screenshotFailure?: boolean
+  /** 模拟截图期间页面状态变化（Round 24.3.7 一致性用例）。 */
+  stateChangeDuringCapture?: boolean
+}
+
+export interface MockPageSummary {
+  pageId: string
+  url: string
+  title: string
+  generation: number
+  loading: boolean
+  elements: BrowserSnapshotElement[]
+  truncated: boolean
+  counts: { candidates: number; interactive: number; context: number }
+  text: string
+  textTruncated: boolean
+  textLength: number
+  note?: string
+}
+
+const MOCK_PAGE_ID = 'page-1'
+const MOCK_SUMMARY_TEXT_CHARS = 600
+
+function identityKey(item: { role: string; name: string }): string {
+  return `${item.role}\u0000${item.name}`
 }
 
 export class MockBrowserSession {
   private readonly datasetRows: BrowserDatasetRow[]
   private readonly permissionDenied: boolean
+  private readonly screenshotFailure: boolean
+  private readonly stateChangeDuringCapture: boolean
   private pageId: 'index' | 'export' | 'help' | null = null
   private phase: BrowserPhase = 'idle'
   private generation = 0
+  private navCount = 0
+  private lastIdentities: Array<{ role: string; name: string }> = []
   private refs = new Map<string, string>()
   private refToElement = new Map<string, BrowserElement>()
+  private refGeneration = new Map<string, number>()
   private closed = false
   private screenshotCount = 0
   private extractCount = 0
@@ -130,6 +161,8 @@ export class MockBrowserSession {
   constructor(options: MockBrowserOptions) {
     this.datasetRows = [...options.datasetRows]
     this.permissionDenied = options.permissionDenied === true
+    this.screenshotFailure = options.screenshotFailure === true
+    this.stateChangeDuringCapture = options.stateChangeDuringCapture === true
   }
 
   private page(): PageDef | null {
@@ -140,6 +173,7 @@ export class MockBrowserSession {
     this.generation += 1
     this.refs = new Map()
     this.refToElement = new Map()
+    this.refGeneration = new Map()
   }
 
   private currentElements(): BrowserElement[] {
@@ -178,9 +212,14 @@ export class MockBrowserSession {
     return this.pageId === 'export' ? `export:${this.phase}` : this.pageId
   }
 
-  /** 页面状态版本（Round 24.3.3：用于进展判断——状态变化后允许重新观察）。 */
+  /**
+   * 页面内容状态版本（Round 24.3.3：用于进展判断——状态变化后允许重新观察）。
+   * Round 24.3.7：改成内容驱动（页面阶段 + 文本），不再随「观察/摘要推进代际」变化，
+   * 否则每次 observe/wait 返回新代际都会被误当成页面状态变化。
+   */
   stateVersion(): string {
-    return `${this.stateLabel()}#g${this.generation}`
+    if (!this.pageId) return 'closed'
+    return `${this.stateLabel()}#${this.pageText()}`
   }
 
   private snapshotElements(): BrowserSnapshotElement[] {
@@ -188,9 +227,11 @@ export class MockBrowserSession {
     const elements = this.currentElements()
     this.nextGeneration()
     const snapshot: BrowserSnapshotElement[] = elements.map((element, index) => {
-      const ref = `@e${index + 1}`
+      // 与真实工具一致：ref 带代际（r{generation}-{index}），旧代际 ref 失效。
+      const ref = `r${this.generation}-${index + 1}`
       this.refs.set(ref, element.id)
       this.refToElement.set(ref, element)
+      this.refGeneration.set(ref, this.generation)
       return {
         ref,
         id: element.id,
@@ -213,8 +254,23 @@ export class MockBrowserSession {
 
   private resolveTarget(args: Record<string, unknown>): { ok: true; element: BrowserElement } | { ok: false; error: string } {
     if (typeof args.ref === 'string' && args.ref.length > 0) {
-      const element = this.refToElement.get(args.ref)
-      if (!element) return { ok: false, error: 'ref_not_found' }
+      const ref = args.ref
+      // 测试脚本的历史简写 @eN：按当前代际下标解析（不携带旧代际）。
+      const legacy = /^@e(\d+)$/.exec(ref)
+      if (legacy) {
+        const index = Number(legacy[1]) - 1
+        const element = this.currentElements()[index]
+        if (!element) return { ok: false, error: 'ref_not_found' }
+        const matched = [...this.refToElement.entries()].find(([, item]) => item === element)
+        return { ok: true, element: matched ? matched[1] : element }
+      }
+      const element = this.refToElement.get(ref)
+      if (!element) {
+        const stale = /^r(\d+)-\d+$/.exec(ref)
+        if (stale && Number(stale[1]) !== this.generation) return { ok: false, error: 'ref_stale' }
+        return { ok: false, error: 'ref_not_found' }
+      }
+      if (this.refGeneration.get(ref) !== this.generation) return { ok: false, error: 'ref_stale' }
       return { ok: true, element }
     }
     if (typeof args.selector === 'string' && args.selector.length > 0) {
@@ -257,8 +313,63 @@ export class MockBrowserSession {
     this.pageId = target
     this.phase = 'idle'
     this.closed = false
+    this.navCount += 1
     this.nextGeneration()
     this.record('navigate', target)
+  }
+
+  /**
+   * 轻量摘要（与真实 PageSummary 对齐）：一次快照（推进代际、重建 ref）+ 有界可见文本。
+   * 摘要里的 ref 属于返回的 generation，可直接用于 page_act。
+   */
+  private summary(): MockPageSummary {
+    const elements = this.snapshotElements()
+    const page = this.page()!
+    const fullText = this.pageText()
+    const text = fullText.replace(/\s+/g, ' ').trim()
+    const textTruncated = text.length > MOCK_SUMMARY_TEXT_CHARS
+    this.lastIdentities = elements.map((element) => ({ role: element.role, name: element.name }))
+    const notes: string[] = []
+    if (textTruncated) notes.push('可见文本已截断，完整内容用 page_extract')
+    return {
+      pageId: MOCK_PAGE_ID,
+      url: page.url,
+      title: page.title,
+      generation: this.generation,
+      loading: false,
+      elements,
+      truncated: false,
+      counts: { candidates: elements.length, interactive: elements.length, context: 0 },
+      text: textTruncated ? text.slice(0, MOCK_SUMMARY_TEXT_CHARS) : text,
+      textTruncated,
+      textLength: text.length,
+      ...(notes.length > 0 ? { note: notes.join('；') } : {}),
+    }
+  }
+
+  private diffElements(
+    before: Array<{ role: string; name: string }>,
+    after: Array<{ role: string; name: string }>,
+  ): { added: Array<{ role: string; name: string }>; removed: Array<{ role: string; name: string }>; truncated: boolean } {
+    const beforeCounts = new Map<string, number>()
+    for (const item of before) beforeCounts.set(identityKey(item), (beforeCounts.get(identityKey(item)) ?? 0) + 1)
+    const afterCounts = new Map<string, number>()
+    const added: Array<{ role: string; name: string }> = []
+    for (const item of after) {
+      const key = identityKey(item)
+      const seen = (afterCounts.get(key) ?? 0) + 1
+      afterCounts.set(key, seen)
+      if (seen > (beforeCounts.get(key) ?? 0)) added.push(item)
+    }
+    const beforeSeen = new Map<string, number>()
+    const removed: Array<{ role: string; name: string }> = []
+    for (const item of before) {
+      const key = identityKey(item)
+      const seen = (beforeSeen.get(key) ?? 0) + 1
+      beforeSeen.set(key, seen)
+      if (seen > (afterCounts.get(key) ?? 0)) removed.push(item)
+    }
+    return { added, removed, truncated: false }
   }
 
   open(args: Record<string, unknown>): { ok: boolean; [key: string]: unknown } {
@@ -280,7 +391,16 @@ export class MockBrowserSession {
         availableEntries: PAGE_DEFS.map((page) => ({ path: page.path, url: page.url })),
       }
     }
+    if (url && path) {
+      return {
+        ok: false,
+        error: 'invalid_arguments',
+        detail: 'page_open 需要 url 或 path 之一，且只能传一个',
+        availableEntries: PAGE_DEFS.map((page) => ({ path: page.path, url: page.url })),
+      }
+    }
     let target: PageDef | undefined
+    let reusedTab = false
     if (path) {
       const normalized = path.replace(/^\.\//, '')
       target = PAGE_DEFS.find((page) => page.path === normalized)
@@ -301,21 +421,31 @@ export class MockBrowserSession {
         availableEntries: PAGE_DEFS.map((page) => ({ path: page.path, url: page.url })),
       }
     }
-    this.pageId = target.id
-    this.phase = 'idle'
-    this.closed = false
-    this.nextGeneration()
-    this.record('open', target.id)
-    // 与真实 page_open 工具契约对齐：打开只返回 PageState 级信息（不含元素引用），
-    // 需要先用 page_observe / page_find 取得当前代际的元素 ref 才能 page_act。
+    if (this.pageId === target.id && !this.closed) {
+      reusedTab = true
+      this.record('open', `${target.id}:reuse`)
+    } else {
+      this.pageId = target.id
+      this.phase = 'idle'
+      this.closed = false
+      this.record('open', target.id)
+    }
+    // 与真实 page_open 契约对齐（Round 24.3.7）：打开即返回轻量摘要（有效 ref + 可见文本摘要），
+    // 状态明确时可直接 page_act，不必再单独 observe。
+    const summary = this.summary()
     return {
       ok: true,
+      pageId: MOCK_PAGE_ID,
       url: target.url,
       path: target.path,
-      title: target.title,
+      title: summary.title,
       state: this.stateLabel(),
-      generation: this.generation,
-      hint: '已打开页面。请调用 page_observe（或 page_find）获取当前代际的元素引用后再用 page_act 操作。',
+      generation: summary.generation,
+      loading: false,
+      reusedTab,
+      summary,
+      elements: summary.elements,
+      hint: '已打开页面并返回当前代际的元素引用与可见文本摘要：可直接用 summary.elements 的 ref 执行 page_act；需要更多元素再用 page_observe / page_find。',
     }
   }
 
@@ -334,22 +464,30 @@ export class MockBrowserSession {
     const maxElements = typeof args.maxElements === 'number' ? args.maxElements : 240
     this.record('observe')
     const elements = this.snapshotElements().slice(0, maxElements)
+    this.lastIdentities = elements.map((element) => ({ role: element.role, name: element.name }))
     const page = this.page()!
     return {
       ok: true,
+      pageId: MOCK_PAGE_ID,
       page: { id: page.id, url: page.url, title: page.title },
+      url: page.url,
+      title: page.title,
       state: this.stateLabel(),
       generation: this.generation,
+      loading: false,
       elements,
+      truncated: false,
+      counts: { candidates: elements.length, interactive: elements.length, context: 0 },
+      text: this.pageText(),
       ...(page.id === 'export' && this.phase === 'loading'
         ? {
             pending: 'export_in_progress',
-            hint: '导出进行中：调用 page_wait({kind:"text", value:"导出完成"}) 等待结果出现，然后 page_extract 读取结果并 page_screenshot 截图确认。',
+            hint: '导出进行中：调用 page_wait({kind:"text", value:"导出完成"}) 等待结果出现，然后 page_extract({mode:"text", screenshot:true}) 一次读取结果并截图确认。',
           }
         : {}),
       ...(page.id === 'export' && this.phase === 'done'
         ? {
-            hint: '导出已完成：用 page_extract({mode:"text"}) 读取结果文本，并用 page_screenshot 截图确认。',
+            hint: '导出已完成：用 page_extract({mode:"text", screenshot:true}) 一次读取结果文本并截图确认。',
           }
         : {}),
     }
@@ -403,6 +541,12 @@ export class MockBrowserSession {
       return { ok: false, error: target.error, ...available }
     }
     const element = target.element
+    const generationBefore = this.generation
+    const urlBefore = this.page()?.url ?? ''
+    const navBefore = this.navCount
+    const previous = [...this.lastIdentities]
+
+    let raw: Record<string, unknown>
     if (action === 'fill') {
       if (element.role !== 'textbox') {
         return { ok: false, error: 'element_not_fillable', element: { id: element.id, role: element.role } }
@@ -412,50 +556,57 @@ export class MockBrowserSession {
       }
       this.fills.push({ page: this.pageId, elementId: element.id, text: args.text })
       this.record('fill', element.id)
-      return { ok: true, action, elementId: element.id, state: this.stateLabel() }
-    }
-    if (action !== 'click') {
+      raw = { ok: true, action, elementId: element.id }
+    } else if (action !== 'click') {
       this.record(action as MockBrowserEvent['type'], element.id)
-      return { ok: true, action, elementId: element.id, state: this.stateLabel() }
+      raw = { ok: true, action, elementId: element.id }
+    } else {
+      this.clicks.push({ page: this.pageId, elementId: element.id, name: element.name, state: this.stateLabel() })
+      this.record('click', element.id)
+      raw = this.clickRaw(element)
+      if (raw.ok === false) return raw
     }
-    this.clicks.push({ page: this.pageId, elementId: element.id, name: element.name, state: this.stateLabel() })
-    this.record('click', element.id)
 
-    // 导航类元素
+    // 与真实 page_act 契约对齐（Round 24.3.7）：操作后采集新代际摘要与变化，
+    // 返回有效 ref，模型无需每次点击后再单独 observe。
+    const summary = this.summary()
+    const navigated = this.navCount !== navBefore || summary.url !== urlBefore
+    const pending = this.pageId === 'export' && this.phase === 'loading'
+    const change = { navigated, ...this.diffElements(previous, this.lastIdentities) }
+    const rawUrl = typeof raw.navigatedTo === 'string' ? this.page()?.url ?? summary.url : summary.url
+    return {
+      ...raw,
+      ok: true,
+      pageId: MOCK_PAGE_ID,
+      url: rawUrl,
+      title: summary.title,
+      state: this.stateLabel(),
+      generation: summary.generation,
+      generationBefore,
+      loading: false,
+      pending,
+      change,
+      summary,
+      ...(pending
+        ? { nextStep: '页面仍在异步处理中：用 page_wait 等待结果出现，不要重复点击同一按钮。' }
+        : {}),
+    }
+  }
+
+  /** 点击元素的状态机副作用（不含返回封装）；失败返回 { ok:false, error }。 */
+  private clickRaw(element: BrowserElement): Record<string, unknown> {
     if (element.role === 'link') {
       if (element.href === '/export') {
         this.navigate('export')
-        // 与真实 page_act 契约对齐：只返回 PageState 级状态，不携带新页面的元素引用。
-        return {
-          ok: true,
-          action,
-          navigatedTo: 'export',
-          state: this.stateLabel(),
-          generation: this.generation,
-          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
-        }
+        return { ok: true, action: 'click', navigatedTo: 'export' }
       }
       if (element.href === '/') {
         this.navigate('index')
-        return {
-          ok: true,
-          action,
-          navigatedTo: 'index',
-          state: this.stateLabel(),
-          generation: this.generation,
-          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
-        }
+        return { ok: true, action: 'click', navigatedTo: 'index' }
       }
       if (element.href === '/help') {
         this.navigate('help')
-        return {
-          ok: true,
-          action,
-          navigatedTo: 'help',
-          state: this.stateLabel(),
-          generation: this.generation,
-          hint: '页面已跳转。请调用 page_observe（或 page_find）获取新页面的元素引用后再操作。',
-        }
+        return { ok: true, action: 'click', navigatedTo: 'help' }
       }
       if (element.href === '/downloads/export-2024.csv') {
         if (this.phase !== 'done') {
@@ -465,10 +616,9 @@ export class MockBrowserSession {
         this.record('download', 'export-2024.csv')
         return {
           ok: true,
-          action,
+          action: 'click',
           downloaded: 'export-2024.csv',
           records: this.datasetRows.map((row) => row.id),
-          state: this.stateLabel(),
         }
       }
       return { ok: false, error: 'unsupported_link', href: element.href ?? null }
@@ -478,30 +628,26 @@ export class MockBrowserSession {
       if (this.phase === 'loading') {
         return {
           ok: true,
-          action,
-          state: this.stateLabel(),
+          action: 'click',
           note: '导出已在进行中，无需重复点击；调用 page_wait({kind:"text", value:"导出完成"}) 等待结果。',
         }
       }
       if (this.phase === 'done') {
         return {
           ok: true,
-          action,
-          state: this.stateLabel(),
-          note: `导出已完成（${this.datasetRows.length} 条记录）；可用 page_extract({mode:"text"}) 读取结果并 page_screenshot 截图确认。`,
+          action: 'click',
+          note: `导出已完成（${this.datasetRows.length} 条记录）；可用 page_extract({mode:"text", screenshot:true}) 读取结果并截图确认。`,
         }
       }
       this.phase = 'loading'
       this.nextGeneration()
       return {
         ok: true,
-        action,
-        state: this.stateLabel(),
+        action: 'click',
         text: this.pageText(),
-        nextStep: '导出处理中：调用 page_wait({kind:"text", value:"导出完成"}) 等待完成，再 page_extract 与 page_screenshot。',
       }
     }
-    return { ok: true, action, elementId: element.id, state: this.stateLabel(), note: '点击已记录，但页面状态未发生变化。' }
+    return { ok: true, action: 'click', elementId: element.id, note: '点击已记录，但页面状态未发生变化。' }
   }
 
   extract(args: Record<string, unknown>): Record<string, unknown> {
@@ -516,6 +662,10 @@ export class MockBrowserSession {
         allowedModes: [...VALID_EXTRACT_MODES],
       }
     }
+    if (args.screenshot !== undefined && typeof args.screenshot !== 'boolean') {
+      return { ok: false, error: 'invalid_arguments', detail: 'screenshot 必须是布尔值' }
+    }
+    const wantScreenshot = args.screenshot === true
     const page = this.page()!
     const maxChars = typeof args.maxChars === 'number' && args.maxChars > 0 ? Math.trunc(args.maxChars) : 20_000
     this.extractCount += 1
@@ -530,46 +680,110 @@ export class MockBrowserSession {
               .map((element) => `- ${element.role}: ${element.name}${element.href ? ` (${element.href})` : ''}`)
               .join('\n')
           : truncated
-      return { ok: true, mode, state: this.stateLabel(), url: page.url, text: body.slice(0, maxChars) }
+      const base: Record<string, unknown> = {
+        ok: true,
+        pageId: MOCK_PAGE_ID,
+        mode,
+        state: this.stateLabel(),
+        url: page.url,
+        text: body.slice(0, maxChars),
+        generation: this.generation,
+      }
+      return wantScreenshot ? this.attachScreenshot(base) : { ...base, consistency: 'screenshot_not_requested' }
     }
     if (typeof args.selector !== 'string' || args.selector.length === 0) {
       return { ok: false, error: 'invalid_arguments', detail: `${mode} 模式需要 selector` }
     }
     const target = this.resolveTarget({ selector: args.selector })
     if (!target.ok) return { ok: false, error: target.error, selector: args.selector }
-    if (mode === 'style') {
+    const base: Record<string, unknown> =
+      mode === 'style'
+        ? {
+            ok: true,
+            pageId: MOCK_PAGE_ID,
+            mode,
+            selector: args.selector,
+            state: this.stateLabel(),
+            url: page.url,
+            generation: this.generation,
+            style: { display: 'block', color: 'rgb(0, 0, 0)', cursor: target.element.role === 'button' ? 'pointer' : 'auto' },
+          }
+        : {
+            ok: true,
+            pageId: MOCK_PAGE_ID,
+            mode,
+            selector: args.selector,
+            state: this.stateLabel(),
+            url: page.url,
+            generation: this.generation,
+            box: { x: 0, y: 0, width: 320, height: 48 },
+          }
+    return wantScreenshot ? this.attachScreenshot(base) : { ...base, consistency: 'screenshot_not_requested' }
+  }
+
+  /** 组合提取里的截图部分：与真实工具一致——加载中不截、失败保留文本、状态变化不采用截图。 */
+  private attachScreenshot(base: Record<string, unknown>): Record<string, unknown> {
+    if (this.pageId === 'export' && this.phase === 'loading') {
       return {
-        ok: true,
-        mode,
-        selector: args.selector,
-        state: this.stateLabel(),
-        style: { display: 'block', color: 'rgb(0, 0, 0)', cursor: target.element.role === 'button' ? 'pointer' : 'auto' },
+        ...base,
+        consistency: 'skipped_loading',
+        screenshotError: '页面仍在加载，未截取画面（加载中的截图不作为最终结果）；等待加载完成后可重试',
       }
     }
-    return {
-      ok: true,
-      mode,
-      selector: args.selector,
-      state: this.stateLabel(),
-      box: { x: 0, y: 0, width: 320, height: 48 },
+    if (this.screenshotFailure) {
+      return {
+        ...base,
+        consistency: 'screenshot_failed',
+        screenshotError: '截图失败：mock 截图失败（文本结果仍保留）',
+      }
     }
+    if (this.stateChangeDuringCapture) {
+      return {
+        ...base,
+        consistency: 'state_changed',
+        screenshotError: '截图期间页面状态发生变化，未采用该截图；文本结果仍然有效，可重新提取',
+      }
+    }
+    const shot = this.takeScreenshot()
+    return {
+      ...base,
+      consistency: 'same_state',
+      screenshot: {
+        pageId: MOCK_PAGE_ID,
+        url: this.page()!.url,
+        mimeType: 'image/png',
+        file: shot.file,
+        bytes: 1024,
+        width: 1280,
+        height: 900,
+      },
+    }
+  }
+
+  private takeScreenshot(): { file: string; width: number; height: number } {
+    this.screenshotCount += 1
+    const file = `screenshot-${this.screenshotCount}.png`
+    this.screenshots.push({ index: this.screenshotCount, page: this.pageId, state: this.stateLabel() })
+    this.record('screenshot', file)
+    return { file, width: 1280, height: 900 }
   }
 
   screenshot(): Record<string, unknown> {
     const open = this.requireOpen()
     if (!open.ok) return { ...open, hint: '请先 page_open 打开页面。' }
     const page = this.page()!
-    this.screenshotCount += 1
-    const file = `screenshot-${this.screenshotCount}.png`
-    this.screenshots.push({ index: this.screenshotCount, page: this.pageId, state: this.stateLabel() })
-    this.record('screenshot', file)
+    const shot = this.takeScreenshot()
     return {
       ok: true,
-      file,
+      pageId: MOCK_PAGE_ID,
+      file: shot.file,
       savedInWorkspace: true,
       width: 1280,
       height: 900,
+      bytes: 1024,
       pageUrl: page.url,
+      url: page.url,
+      generation: this.generation,
       state: this.stateLabel(),
       note:
         this.pageId === 'export' && this.phase === 'done'
@@ -611,28 +825,53 @@ export class MockBrowserSession {
     }
     this.waits.push({ kind, value, matched, state: this.stateLabel() })
     this.record('wait', `${kind}:${value}:${matched ? 'matched' : 'unmatched'}`)
+    const condition = { kind, value }
     if (!matched) {
+      const currentText = this.pageText().replace(/\s+/g, ' ').trim()
       return {
         ok: false,
         error: 'wait_condition_not_met',
+        detail: `等待条件「${value}」未满足`,
+        pageId: MOCK_PAGE_ID,
+        condition,
         kind,
         value,
         state: this.stateLabel(),
-        currentText: this.pageText(),
+        url: page.url,
+        generation: this.generation,
+        loading: this.pageId === 'export' && this.phase === 'loading',
+        matched: false,
+        timedOut: true,
+        waitedMs: 1000,
+        evidence: currentText.slice(0, 200),
         hint:
           this.pageId === 'export' && this.phase === 'loading'
             ? '仍在导出中；可用 page_wait({kind:"text", value:"导出完成"}) 等待。'
             : '条件尚未满足：请先 page_extract 查看当前页面文本，或 page_observe 查看元素。',
       }
     }
+    const summary = this.summary()
     return {
       ok: true,
+      pageId: MOCK_PAGE_ID,
+      condition,
       kind,
       value,
       state: this.stateLabel(),
+      url: page.url,
+      generation: summary.generation,
+      loading: false,
+      matched: true,
+      timedOut: false,
+      waitedMs: 300,
+      evidence: `命中文本：…${summary.text.slice(0, 120)}…`,
       text: this.pageText(),
-      generation: this.generation,
-      note: this.pageId === 'export' && this.phase === 'done' ? '结果已出现：用 page_extract 读取并 page_screenshot 截图确认。' : undefined,
+      summary,
+      elements: summary.elements,
+      note:
+        this.pageId === 'export' && this.phase === 'done'
+          ? '结果已出现：可用 page_extract({mode:"text", screenshot:true}) 一次读取结果并截图确认。'
+          : undefined,
     }
   }
 

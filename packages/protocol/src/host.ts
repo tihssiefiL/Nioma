@@ -9,11 +9,13 @@
 import type { ApprovalPayload, AskUserPayload, PlanPayload } from './interaction'
 import type {
   PageActInput,
+  PageActResult,
   PageExtractInput,
   PageExtractResult,
   PageFindQuery,
   PageObservation,
   PageOpenInput,
+  PageOpenResult,
   PageScreenshotResult,
   PageState,
   PageViewState,
@@ -254,9 +256,9 @@ export interface HostResultMap {
   taskSetStatus: { item: SessionTaskItem; items?: SessionTaskItem[] }
   taskClear: { removed: number }
   delegateAgents: { results: DelegationOutcome[] }
-  pageOpen: PageState
+  pageOpen: PageOpenResult
   pageObserve: PageObservation
-  pageAct: PageState
+  pageAct: PageActResult
   pageExtract: PageExtractResult
   pageScreenshot: PageScreenshotResult
   pageFind: PageObservation

@@ -14,13 +14,17 @@ import {
   describeError,
   PAGE_LIMITS,
   type PageActInput,
+  type PageActResult,
+  type PageElementIdentity,
   type PageExtractInput,
   type PageExtractResult,
   type PageFindQuery,
   type PageObservation,
   type PageOpenInput,
+  type PageOpenResult,
   type PageScreenshotResult,
   type PageState,
+  type PageSummary,
   type PageViewState,
   type PageWaitCondition,
   type PageWaitResult,
@@ -31,9 +35,9 @@ type TypeBoxModule = typeof import('typebox')
 
 /** runtime 注入的宿主调用；每个方法已经带上 sessionId。 */
 export interface PageCaller {
-  open(input: PageOpenInput): Promise<PageState>
+  open(input: PageOpenInput): Promise<PageOpenResult>
   observe(maxElements?: number): Promise<PageObservation>
-  act(input: PageActInput): Promise<PageState>
+  act(input: PageActInput): Promise<PageActResult>
   extract(input: PageExtractInput): Promise<PageExtractResult>
   screenshot(): Promise<PageScreenshotResult>
   find(query: PageFindQuery): Promise<PageObservation>
@@ -56,6 +60,63 @@ function stateText(state: PageState | PageViewState): string {
     state.loading ? '状态：仍在加载子资源' : '状态：加载完成',
   ]
   return lines.filter(Boolean).join('\n')
+}
+
+function elementRows(elements: PageSummary['elements']): string[] {
+  return elements.map((element) => {
+    const name = element.name ? `「${element.name}」` : ''
+    const editable = element.editable ? ' · 可编辑' : ''
+    return `- ${element.ref}: ${element.role}${name}${editable}`
+  })
+}
+
+/** 渲染轻量摘要：有界元素 + 有界可见文本；截断时说明继续读取方式。 */
+function summaryText(summary: PageSummary): string {
+  const header = [
+    `页面摘要（${summary.url}${summary.title ? ` · ${summary.title}` : ''}，代际 ${summary.generation}）：`,
+    summary.loading ? '页面仍在加载子资源' : null,
+  ].filter(Boolean)
+  const rows = elementRows(summary.elements)
+  const elementBlock =
+    rows.length === 0
+      ? ['当前没有可操作元素（可能仍在渲染；可用 page_observe 重新观察或 page_extract 读正文）。']
+      : [
+          summary.truncated
+            ? `元素（候选 ${summary.counts.candidates} 个，这里列出 ${summary.elements.length} 个，可交互优先；找具体元素用 page_find）：`
+            : `元素（${summary.elements.length} 个，ref 属于代际 ${summary.generation}，可直接用于 page_act）：`,
+          ...rows,
+        ]
+  const text = summary.text
+    ? [`可见文本${summary.textTruncated ? `（前 ${summary.text.length} 字，全文 ${summary.textLength ?? '未知'} 字，已截断）` : ''}：${summary.text}`]
+    : []
+  const notes = summary.note ? [`提示：${summary.note}`] : []
+  return [...header, ...elementBlock, ...text, ...notes].join('\n')
+}
+
+function identitiesText(items: PageElementIdentity[]): string {
+  return items.map((item) => `${item.role}${item.name ? `「${item.name}」` : ''}`).join('、')
+}
+
+function actChangeText(result: PageActResult): string[] {
+  const lines: string[] = []
+  lines.push(
+    result.change.navigated
+      ? '页面变化：发生了导航（旧 ref 全部失效，以下引用属于新代际）。'
+      : '页面变化：未发生导航。',
+  )
+  if (result.change.added.length > 0) {
+    lines.push(`新增元素：${identitiesText(result.change.added)}${result.change.truncated ? ' 等' : ''}`)
+  }
+  if (result.change.removed.length > 0) {
+    lines.push(`消失元素：${identitiesText(result.change.removed)}${result.change.truncated ? ' 等' : ''}`)
+  }
+  if (result.change.added.length === 0 && result.change.removed.length === 0) {
+    lines.push('未见元素变化。')
+  }
+  if (result.pending) {
+    lines.push('页面仍在加载或异步处理中：可用 page_wait 等待目标状态出现，不要重复点击同一按钮。')
+  }
+  return lines
 }
 
 function observationText(observation: PageObservation): string {
@@ -126,7 +187,8 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         'url 支持 http/https，裸域名按 https，localhost:端口按 http（本地 dev server）；' +
         'path 是项目内已授权的 HTML 文件或含 index.html 的目录（走 nioma-page:// token 加载）。' +
         '用户已给出可访问地址或本地页面入口时直接打开目标页，不要先用 bash/find/read 探索项目来了解站点。' +
-        '打开后先 page_observe / page_find 获取当前代际的元素引用，再决定后续操作。',
+        '返回结果已包含当前代际的元素引用与有界可见文本摘要：状态明确时可直接 page_act，无需再单独 page_observe；' +
+        '需要未列出的元素或完整结构时再用 page_observe / page_find。',
       promptSnippet: 'page_open(url | path, viewport?) — 打开页面（新开标签，同地址切过去）',
       parameters: Type.Object({
         url: Type.Optional(Type.String({ description: '页面地址；裸域名按 https，localhost 按 http 打开' })),
@@ -141,7 +203,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       async execute(_toolCallId, params) {
         const url = String(params.url ?? '').trim()
         const path = typeof params.path === 'string' ? params.path.trim() : ''
-        const details: { url: string; opened: boolean; state: PageState | null } = {
+        const details: { url: string; opened: boolean; state: PageOpenResult | null } = {
           url: url || path,
           opened: false,
           state: null,
@@ -177,8 +239,13 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         )
         details.opened = true
         details.state = state
+        const header = [
+          state.reusedTab ? '已切到已打开的同地址标签。' : '已打开页面。',
+          stateText(state),
+          summaryText(state.summary),
+        ].join('\n')
         return {
-          content: [{ type: 'text' as const, text: stateText(state) }],
+          content: [{ type: 'text' as const, text: header }],
           details,
         }
       },
@@ -261,7 +328,8 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       description:
         '对当前页面执行一个操作：click / fill / press / hover / scroll / select。' +
         '优先传 ref（原生输入事件，走完整渲染管线）；ref 失效时用 page_observe/page_find 重新获取，或改用 selector。' +
-        '页面跳转后旧 ref 失效，需要重新观察。fill 是整段替换，不是追加。',
+        '返回操作后的页面状态、是否导航、元素变化、是否仍在异步处理，以及新代际的元素引用与可见文本摘要；' +
+        '状态明确时可直接继续下一步操作，无需每次操作后再 page_observe。fill 是整段替换，不是追加。',
       promptSnippet: 'page_act(action, ref?, selector?, text?, key?, deltaY?, position?, option?) — 操作页面',
       parameters: Type.Object({
         action: Type.Union(
@@ -299,7 +367,7 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         if (params.position === 'top' || params.position === 'bottom') input.position = params.position
         if (params.option && typeof params.option === 'object') input.option = params.option
 
-        const details: { input: PageActInput; acted: boolean; state: PageState | null } = {
+        const details: { input: PageActInput; acted: boolean; state: PageActResult | null } = {
           input,
           acted: false,
           state: null,
@@ -320,12 +388,18 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         const state = await call.act(input)
         details.acted = true
         details.state = state
-        const summary =
+        const headline =
           input.action === 'click' || input.action === 'hover'
             ? `已对 ${input.ref ?? input.selector} 执行 ${input.action}。`
             : `已执行 ${input.action}。`
+        const lines = [
+          headline,
+          `操作前代际 ${state.generationBefore}，当前代际 ${state.generation}${state.loading ? '（仍在加载）' : ''}。`,
+          ...actChangeText(state),
+          summaryText(state.summary),
+        ]
         return {
-          content: [{ type: 'text' as const, text: [summary, stateText(state)].join('\n') }],
+          content: [{ type: 'text' as const, text: lines.join('\n') }],
           details,
         }
       },
@@ -337,8 +411,9 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       description:
         '从当前页面按选择器取内容：text（innerText）、markdown（粗转换，保留标题/列表/代码块）、' +
         'style（getComputedStyle 计算样式，检查前端样式必须用它，截图看不准数值）、box（视口盒模型）。' +
-        '缺省 selector 为 body。用户要求读取/提取/汇报页面结果时用它取得可验证内容。',
-      promptSnippet: 'page_extract(selector?, mode, properties?, maxChars?) — 提取正文/样式/盒模型',
+        '缺省 selector 为 body。用户要求读取/提取/汇报页面结果时用它取得可验证内容。' +
+        '传 screenshot:true 可在同一次调用里附带当前视口截图（校验与文本为同一页面状态；页面仍在加载或状态已变时不返回截图并说明原因，文本仍保留）。',
+      promptSnippet: 'page_extract(selector?, mode, properties?, maxChars?, screenshot?) — 提取正文/样式/盒模型（可附带截图）',
       parameters: Type.Object({
         selector: Type.Optional(Type.String({ description: 'CSS 选择器，缺省 body' })),
         mode: Type.Union(
@@ -347,6 +422,11 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         ),
         properties: Type.Optional(Type.Array(Type.String(), { description: 'mode=style 时限定属性，缺省读常用属性集' })),
         maxChars: Type.Optional(Type.Number({ description: '正文上限，默认 20000' })),
+        screenshot: Type.Optional(
+          Type.Boolean({
+            description: '同时截取当前视口 PNG（与提取内容校验为同一页面状态）；用户要求截图或需要确认结果视觉状态时传 true，默认 false',
+          }),
+        ),
       }),
       async execute(_toolCallId, params) {
         const input: PageExtractInput = { mode: params.mode as PageExtractInput['mode'] }
@@ -355,9 +435,34 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
           input.properties = params.properties.filter((item): item is string => typeof item === 'string')
         }
         if (typeof params.maxChars === 'number') input.maxChars = params.maxChars
+        if (params.screenshot === true) input.screenshot = true
 
         const result = await call.extract(input)
-        return { content: [{ type: 'text' as const, text: extractText(result) }], details: { result } }
+        const blocks: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          { type: 'text', text: extractText(result) },
+        ]
+        const lines: string[] = []
+        if (result.consistency === 'same_state' && result.screenshot) {
+          const shot = result.screenshot
+          lines.push(`已同时截取当前页面（${shot.width}×${shot.height}，${Math.round(shot.bytes / 1024)}KB，与提取内容同一页面状态）：${shot.url}`)
+          if (shot.file) lines.push(`已保存到会话生成文件 ${shot.file}（用户可在生成文件面板查看）。`)
+          blocks.push({ type: 'image', data: shot.base64, mimeType: shot.mimeType })
+        } else if (result.screenshotError) {
+          lines.push(`截图未完成：${result.screenshotError}；上面的提取结果仍然有效。`)
+        }
+        if (lines.length > 0) {
+          blocks.push({ type: 'text', text: lines.join('\n') })
+        }
+        return {
+          content: blocks,
+          details: {
+            result: {
+              ...result,
+              // 截图 base64 不进入 details 诊断字段，只通过图片内容块交给模型。
+              ...(result.screenshot ? { screenshot: { ...result.screenshot, base64: '' } } : {}),
+            },
+          },
+        }
       },
     }),
 
@@ -404,7 +509,8 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
       label: '等待条件',
       description:
         '等待页面满足 URL 片段 / 可见文本 / CSS 选择器条件之一，最多 30 秒。' +
-        'SPA 内容异步渲染或点击触发异步处理时，先用它等待结果出现（如等待完成文本/目标选择器），不要反复点击同一按钮或轮询截图。',
+        'SPA 内容异步渲染或点击触发异步处理时，先用它等待结果出现（如等待完成文本/目标选择器），不要反复点击同一按钮或轮询截图。' +
+        '条件满足后返回命中证据、当前代际的元素引用与有界可见文本摘要，通常可直接据此继续提取/截图或回复；超时会返回当前可见文本片段帮助调整条件。',
       promptSnippet: 'page_wait(kind, value, timeoutMs?) — 等待 url/text/selector 条件',
       parameters: Type.Object({
         kind: Type.Union(
@@ -419,9 +525,23 @@ export function createPageTools(pi: PiModule, Type: TypeBoxModule, call: PageCal
         const value = String(params.value ?? '')
         const timeoutMs = typeof params.timeoutMs === 'number' ? params.timeoutMs : undefined
         const result = await call.waitFor({ kind, value }, timeoutMs)
-        const text = result.matched
-          ? `已满足${kind}条件「${value}」，等待 ${result.waitedMs}ms。`
-          : `等待 ${result.waitedMs}ms 后条件「${value}」仍未满足。可能是内容未渲染、文本不一致或选择器不存在。`
+        let text: string
+        if (result.matched) {
+          const lines = [
+            `已满足${kind}条件「${value}」，等待 ${result.waitedMs}ms。`,
+            result.evidence ? `证据：${result.evidence}` : null,
+            `当前页面：${result.url}（代际 ${result.generation ?? '未知'}${result.loading ? '，仍在加载' : ''}）`,
+            result.summary ? summaryText(result.summary) : null,
+          ].filter(Boolean)
+          text = lines.join('\n')
+        } else {
+          const lines = [
+            `等待 ${result.waitedMs}ms 后条件「${value}」仍未满足。可能是内容未渲染、文本不一致或选择器不存在。`,
+            result.evidence ? `当前可见文本片段：${result.evidence}` : null,
+            result.error ? `说明：${result.error}` : null,
+          ].filter(Boolean)
+          text = lines.join('\n')
+        }
         return {
           content: [{ type: 'text' as const, text }],
           details: { result },

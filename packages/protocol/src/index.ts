@@ -608,7 +608,7 @@ export type {
   RunErrorSummaryInput,
 } from './run-error'
 export type { ErrorCode } from './errors'
-export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS, PAGE_NAV_IPC, PAGE_PICK_IPC } from './page'
+export { PAGE_DEFAULT_VIEWPORT, PAGE_IPC, PAGE_LIMITS, PAGE_NAV_IPC, PAGE_PICK_IPC, PAGE_SUMMARY_LIMITS } from './page'
 export type {
   PageActAction,
   PageIpcChannel,
@@ -619,8 +619,10 @@ export type {
   PageViewLayout,
   PageViewState,
   PageActInput,
+  PageActResult,
   PageBox,
   PageElement,
+  PageElementIdentity,
   PageExtractInput,
   PageExtractMode,
   PageExtractResult,
@@ -628,9 +630,12 @@ export type {
   PageObservation,
   PageObservationCounts,
   PageOpenInput,
+  PageOpenResult,
   PageScreenshotResult,
   PageSelectOption,
   PageState,
+  PageStateChange,
+  PageSummary,
   PageViewport,
   PageWaitCondition,
   PageWaitKind,

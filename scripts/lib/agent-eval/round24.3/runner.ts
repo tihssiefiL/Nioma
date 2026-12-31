@@ -103,10 +103,9 @@ import {
   buildRequestDiagnostic,
   type RequestDiagnosticRecord,
 } from '../round24.3.3/diagnostics'
-import {
-  classifyCompletionClaim,
-  type CompletionClaimResult,
-} from '../round24.3.5/completion-claim'
+import type { CompletionClaimResult } from '../round24.3.5/completion-claim'
+import { classifyCompletionClaim } from '../round24.3.7/completion-claim'
+import { buildBrowserRemainingReminder } from '../round24.3.7/browser-remaining'
 import { decideBrowserExecutionPolicy } from '../round24.3.5/browser-execution-policy'
 import {
   createBrowserProgressTracker,
@@ -850,6 +849,8 @@ export async function runRealEval(
           let finalizationChargedOutput = 0
           let finalizationChargedCost = 0
           let pendingProgressReminder: string | null = null
+          let lastBrowserReminderSignature: string | null = null
+          let browserRemindersInjected = 0
           let lastTurnReminderIssued = false
           let pendingRequestDiag: {
             requestEntry: Record<string, unknown>
@@ -977,6 +978,23 @@ export async function runRealEval(
               }
               for (const notice of decision.notices) {
                 messages.push({ role: 'user', content: notice.text })
+              }
+              if (
+                governorMode === 'remind' &&
+                browserPolicyPromptEnabled &&
+                browserSnapshotBefore &&
+                browserRemindersInjected < 3
+              ) {
+                const reminder = buildBrowserRemainingReminder({
+                  snapshot: browserSnapshotBefore,
+                  remainingRequests: decision.remainingRequests,
+                  previousSignature: lastBrowserReminderSignature,
+                })
+                if (reminder.emit) {
+                  lastBrowserReminderSignature = reminder.signature
+                  browserRemindersInjected += 1
+                  messages.push({ role: 'user', content: reminder.text })
+                }
               }
               if (pendingProgressReminder) {
                 messages.push({ role: 'user', content: pendingProgressReminder })

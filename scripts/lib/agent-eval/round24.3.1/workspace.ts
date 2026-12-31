@@ -47,7 +47,11 @@ export interface ScenarioWorkspaceSeed2431 {
   }
   browserRows?: BrowserDatasetRow[]
   /** Round 24.3.5：页面权限被拒绝模拟。 */
-  browserOptions?: { permissionDenied?: boolean }
+  browserOptions?: {
+    permissionDenied?: boolean
+    screenshotFailure?: boolean
+    stateChangeDuringCapture?: boolean
+  }
 }
 
 export interface RecordedToolCall {
@@ -156,6 +160,8 @@ export class EvalWorkspace2431 {
     this.browser = new MockBrowserSession({
       datasetRows: rows,
       ...(seed.browserOptions?.permissionDenied ? { permissionDenied: true } : {}),
+      ...(seed.browserOptions?.screenshotFailure ? { screenshotFailure: true } : {}),
+      ...(seed.browserOptions?.stateChangeDuringCapture ? { stateChangeDuringCapture: true } : {}),
     })
     this.todos = {}
     this.git = {
@@ -603,6 +609,9 @@ export function validateMockToolArgs(name: string, args: Record<string, unknown>
       if (typeof args.mode !== 'string' || !modes.includes(args.mode)) {
         return `page_extract 需要 mode ∈ ${modes.join('|')}`
       }
+      if (args.screenshot !== undefined && typeof args.screenshot !== 'boolean') {
+        return 'page_extract 的 screenshot 必须是布尔值'
+      }
       return null
     }
     case 'page_wait': {
@@ -715,8 +724,13 @@ export function createScenarioRuntime2431(
         return workspace.browser.find(args)
       case 'page_act':
         return workspace.browser.act(args)
-      case 'page_extract':
-        return workspace.browser.extract(args)
+      case 'page_extract': {
+        const result = workspace.browser.extract(args)
+        if (isRecord(result) && isRecord(result.screenshot) && typeof result.screenshot.file === 'string') {
+          workspace.materializeScreenshot({ ok: true, file: result.screenshot.file })
+        }
+        return result
+      }
       case 'page_wait':
         return workspace.browser.wait(args)
       case 'page_evaluate':

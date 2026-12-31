@@ -129,8 +129,17 @@ export class BrowserProgressTracker {
         case 'page_open': {
           this.pageOpened = true
           const result = asRecord(call.result)
-          if (Array.isArray(result?.elements) && result.elements.length > 0) {
+          const summary = asRecord(result?.summary)
+          const elements = Array.isArray(summary?.elements)
+            ? summary.elements
+            : Array.isArray(result?.elements)
+              ? result.elements
+              : []
+          if (elements.length > 0) {
             this.pageNavigationObserved = true
+          }
+          if (summary?.loading === true || result?.loading === true) {
+            this.asyncPendingObserved = true
           }
           break
         }
@@ -141,12 +150,15 @@ export class BrowserProgressTracker {
           if (action === 'click' || action === 'press' || action === 'select' || action === 'fill') {
             this.actionSeenBeforeScreenshot = true
           }
+          const result = asRecord(call.result)
           const state = resultState(call.result)
-          if (/loading|pending|in_progress|running/i.test(state)) {
+          if (result?.pending === true || /loading|pending|in_progress|running/i.test(state)) {
             this.asyncPendingObserved = true
           } else if (/done|complete|success|finished/i.test(state)) {
             this.resultObserved = true
           }
+          const change = asRecord(result?.change)
+          if (change?.navigated === true) this.pageNavigationObserved = true
           break
         }
         case 'page_wait': {
@@ -170,12 +182,20 @@ export class BrowserProgressTracker {
         }
         case 'page_extract': {
           this.extractionObserved = true
+          const result = asRecord(call.result)
           const text = resultText(call.result)
           if (text.length > 0 && /complete|done|完成/i.test(text)) {
             this.resultObserved = true
           } else if (text.length > 0 && this.actionSeenBeforeScreenshot) {
             // 动作之后提取到非空页面内容：视为已观察到操作结果（不依赖具体页面文案）。
             this.resultObserved = true
+          }
+          // 组合提取里的截图（仅一致性校验通过的截图才算数）。
+          if (result?.consistency === 'same_state' && result?.screenshot) {
+            this.screenshotObserved = true
+            if (this.actionSeenBeforeScreenshot || this.resultObserved || this.waitMatched) {
+              this.screenshotAfterActionResult = true
+            }
           }
           break
         }
