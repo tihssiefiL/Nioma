@@ -49,6 +49,22 @@ function startStore(
 }
 
 describe('ExecutionTimelineStore', () => {
+  it('关闭响应正文时只记录压缩状态和用量', () => {
+    const { store, handle } = startStore({ value: 1000 })
+    store.applyPolicy({
+      recordTimeline: true, requestBodies: false, responseBodies: false,
+      toolDetails: false, redactSensitive: true,
+    })
+    handle.compactionStart('manual', 1100)
+    handle.compactionEnd({ ok: true, summary: '私密摘要', tokensBefore: 50000 }, 1200)
+    const target = { sessionId: 's1', runId: 'r1' }
+    const event = store.snapshot(target)!.events.find(item => item.kind === 'compaction')!
+    expect(event.summary).toContain('手动压缩完成 · 压缩前 50000')
+    const detail = store.eventDetail({ ...target, eventId: event.id })!
+    expect(detail.sections.map(section => section.label)).toEqual(['触发原因', '压缩结果'])
+    expect(JSON.stringify(detail)).not.toContain('私密摘要')
+  })
+
   it('records a complete turn: requests, response, thinking, parallel tools, files, interactions and summary', () => {
     const now = { value: 1_000 }
     const { store, handle } = startStore(now)
@@ -111,7 +127,8 @@ describe('ExecutionTimelineStore', () => {
     handle.interactionStart('i1', 'approval', { toolName: 'bash', command: 'rm -rf tmp', sessionId: 's1', runId: 'r1' }, 1_950)
     handle.interactionEnd('i1', { decision: 'once', source: 'user' }, 2_050)
     handle.compactionStart('threshold', 2_060)
-    handle.compactionEnd({ ok: true, tokensBefore: 17000, tokensAfter: 3000, contextWindow: 200_000 }, 2_160)
+    expect(store.snapshot({ sessionId: 's1', runId: 'r1' })!.events.at(-1)?.summary).toContain('正在生成历史摘要')
+    handle.compactionEnd({ ok: true, summary: '保留的任务进度', tokensBefore: 17000, tokensAfter: 3000, contextWindow: 200_000 }, 2_160)
     handle.retryStart({ attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'HTTP 500' }, 2_170)
     handle.retryEnd({ success: true, attempt: 1 }, 2_370)
     handle.error('一次可恢复异常', 2_380)
@@ -140,6 +157,10 @@ describe('ExecutionTimelineStore', () => {
     expect(snapshot.summary.totalTokens).toBe(170)
     expect(snapshot.summary.cacheHitRate).toBeCloseTo(50 / 150, 6)
     expect(snapshot.summary.cost).toEqual({ source: 'reported', currency: 'USD', amount: 0.002 })
+    const compact = snapshot.events.find(event => event.kind === 'compaction')!
+    expect(compact.summary).toContain('达到阈值自动压缩完成 · 压缩前 17000 · 压缩后约 3000')
+    expect(store.eventDetail({ sessionId: 's1', runId: 'r1', eventId: compact.id })!.sections)
+      .toContainEqual(expect.objectContaining({ label: '压缩摘要', text: '保留的任务进度' }))
     const kinds = snapshot.events.map((event) => event.kind)
     expect(kinds).toEqual(expect.arrayContaining([
       'user_input',

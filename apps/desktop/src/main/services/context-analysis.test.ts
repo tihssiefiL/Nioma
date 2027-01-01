@@ -418,8 +418,9 @@ describe('第七轮：互斥分区与回归不变量', () => {
         expect(Number.isFinite(value)).toBe(true)
         expect(value).toBeGreaterThanOrEqual(0)
       }
-      expect(budget.availableInputBudget).toBe(Math.max(0, window - 16384))
-      expect(budget.compactionTriggerTokens).toBe(Math.max(0, window - 16384))
+      const expected = window === 1000000 ? 900000 : Math.max(0, window - 16384)
+      expect(budget.availableInputBudget).toBe(expected)
+      expect(budget.compactionTriggerTokens).toBe(expected)
     }
     expect(computeShadowBudget(result, 8192).budgetInsufficient).toBe(true)
     expect(computeShadowBudget(result, 8192).shortfallTokens).toBeGreaterThan(0)

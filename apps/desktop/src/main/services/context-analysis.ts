@@ -1,3 +1,4 @@
+import { compactionReserve } from './compaction-reserve'
 import { createHash } from 'node:crypto'
 import type {
   AgentContext,
@@ -745,17 +746,18 @@ export function computeShadowBudget(
   const dynamicTokens = decisions
     .filter((decision) => decision.tier !== 'A')
     .reduce((sum, decision) => sum + decision.estimatedTokens, 0)
-  const availableInputBudget = Math.max(0, contextWindow - analysis.piReserveTokens)
+  const reserveTokens = compactionReserve(contextWindow, analysis.piReserveTokens)
+  const availableInputBudget = Math.max(0, contextWindow - reserveTokens)
   return {
     contextWindow,
-    reserveTokens: analysis.piReserveTokens,
+    reserveTokens,
     keepRecentTokens: analysis.piKeepRecentTokens,
     availableInputBudget,
     requiredTokens,
     dynamicTokens,
     decisions,
     // Pi: shouldCompact = tokens > contextWindow - reserveTokens
-    compactionTriggerTokens: Math.max(0, contextWindow - analysis.piReserveTokens),
+    compactionTriggerTokens: availableInputBudget,
     budgetInsufficient: requiredTokens > availableInputBudget,
     shortfallTokens: Math.max(0, requiredTokens - availableInputBudget),
   }

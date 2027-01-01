@@ -142,6 +142,15 @@ interface StoredRequest {
   sourcesEmitted: boolean
 }
 
+function compactionLabel(reason?: string): string {
+  switch (reason) {
+    case 'manual': return '手动压缩'
+    case 'threshold': return '达到阈值自动压缩'
+    case 'overflow': return '上下文溢出恢复'
+    default: return '上下文压缩'
+  }
+}
+
 interface StoredRun {
   sessionId: string
   runId: string
@@ -166,6 +175,7 @@ interface StoredRun {
   lastHeaderFingerprint?: string
   finishedEmitted?: boolean
   compactionEventId?: string
+  compactionReason?: string
   retryEventId?: string
   interactionEvents: Map<string, string>
   toolEvents: Map<string, string>
@@ -1392,17 +1402,14 @@ export class ExecutionTimelineStore {
 
   compactionStart(run: StoredRun, reason: string, at: number): void {
     try {
-      const map: Record<string, string> = { manual: '手动压缩', threshold: '达到阈值自动压缩', overflow: '上下文溢出恢复' }
       const event = this.appendEvent(run, {
         kind: 'compaction',
         label: '上下文压缩',
         startedAt: at,
         status: 'running',
-        summary: map[reason] ?? reason,
-        detail: {
-          sections: this.cappedSections([{ label: '触发原因', text: map[reason] ?? reason }]),
-        },
+        summary: compactionLabel(reason) + ' · 正在生成历史摘要…',
       })
+      run.compactionReason = reason
       run.compactionEventId = event.summary.id
       this.emitChanges(run)
     } catch {
@@ -1416,6 +1423,7 @@ export class ExecutionTimelineStore {
       ok: boolean
       aborted?: boolean
       error?: string
+      summary?: string
       tokensBefore?: number
       tokensAfter?: number
       contextWindow?: number
@@ -1438,12 +1446,20 @@ export class ExecutionTimelineStore {
       }
       const status: TimelineEventStatus = info.aborted ? 'stopped' : info.ok ? 'ok' : 'error'
       const durationMs = Math.max(0, at - event.summary.startedAt)
+      const reason = compactionLabel(info.reason ?? run.compactionReason)
       const tokens = [
         info.tokensBefore != null ? `压缩前 ${info.tokensBefore}` : null,
         info.tokensAfter != null ? `压缩后约 ${info.tokensAfter}` : null,
         info.contextWindow != null ? `窗口 ${info.contextWindow}` : null,
       ].filter((item): item is string => Boolean(item))
       const sections: TimelineEventSection[] = [
+        {
+          label: '触发原因',
+          text: reason,
+        },
+        ...(info.ok && info.summary && run.capture.responseBodies
+          ? [{ label: '压缩摘要', text: this.redact(run, info.summary) }]
+          : []),
         {
           label: '压缩结果',
           text: JSON.stringify(
@@ -1470,13 +1486,14 @@ export class ExecutionTimelineStore {
           endedAt: at,
           durationMs,
           summary: info.ok
-            ? `上下文压缩完成${tokens.length ? ' · ' + tokens.join(' · ') : ''}`
+            ? `${reason}完成${tokens.length ? ' · ' + tokens.join(' · ') : ''}`
             : info.aborted
-              ? '上下文压缩已取消'
-              : `上下文压缩失败：${firstLine(info.error ?? '', 80)}`,
+              ? `${reason}已取消`
+              : `${reason}失败：${firstLine(this.redact(run, info.error ?? '未生成摘要'), 80)}`,
         },
         { sections: this.cappedSections(sections) },
       )
+      run.compactionReason = undefined
       run.compactionEventId = undefined
       this.emitChanges(run)
     } catch {
@@ -2354,6 +2371,7 @@ export class TimelineRunHandle {
       ok: boolean
       aborted?: boolean
       error?: string
+      summary?: string
       tokensBefore?: number
       tokensAfter?: number
       contextWindow?: number

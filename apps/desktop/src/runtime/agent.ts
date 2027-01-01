@@ -140,6 +140,7 @@ import {
 import { summarizeTaskPlan } from '@nioma/protocol'
 import type { PromptAssemblyBasis } from '../main/services/execution-timeline-analysis'
 import { isInvalidCompactionSummaryError } from '../main/services/compaction-guard'
+import { configureCompaction } from '../main/services/compaction-reserve'
 import { compactionGovernor } from '../main/services/compaction-governor'
 import { SkillStore } from '../main/services/skill-store'
 import { createSkillTool, readSkillDirectoryResource } from '../main/services/granted-skill'
@@ -1949,6 +1950,7 @@ async function runAgent(
         },
       }))
     })()
+    configureCompaction(settingsManager, model)
     const created = await createAgentSession({
       model,
       modelRuntime,
@@ -2230,7 +2232,7 @@ async function runAgent(
               ...(event.aborted ? { aborted: true } : {}),
               ...(event.errorMessage ? { error: stripCompactionPrefix(event.errorMessage) } : {}),
               ...(result
-                ? { tokensBefore: result.tokensBefore, tokensAfter: result.estimatedTokensAfter }
+                ? { tokensBefore: result.tokensBefore, tokensAfter: result.estimatedTokensAfter, summary: result.summary }
                 : {}),
               ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
             },
@@ -2900,6 +2902,7 @@ async function compactSession(payload: {
         ok: true,
         auto: false,
         reason: 'manual',
+        summary: result.summary,
         tokensBefore: result.tokensBefore,
         tokensAfter: result.estimatedTokensAfter,
         ...(usage?.context?.contextWindow ? { contextWindow: usage.context.contextWindow } : {}),
