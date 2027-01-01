@@ -1137,9 +1137,8 @@ export class RunFinishedSettlement {
           if (!context.sessionId) return
           this.deps.turnQueue?.onRunFinished(
             context.sessionId,
-            event.status === 'done' && !context.delivery.succeeded
-              ? context.delivery.kind
-              : context.turnStatus,
+            // 用户排队的是独立消息，正常结束即可继续，任务交付评分仍供调度器使用。
+            context.delivery.kind === 'cancelled' ? 'stopped' : context.turnStatus,
             {
               runId: event.runId,
               ...(context.queueReleaseToken !== undefined

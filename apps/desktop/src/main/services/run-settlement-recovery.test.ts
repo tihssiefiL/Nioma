@@ -144,6 +144,25 @@ afterEach(() => {
 })
 
 describe('P0 结算依赖：历史持久化成功后才能释放后续自动派发（真实 TurnQueue）', () => {
+  it('正常回复结束后自动发送下一条，即使任务未执行验收', async () => {
+    const q = makeTurnQueue()
+    try {
+      const { deps } = createDeps()
+      const settlement = new RunFinishedSettlement({ ...deps, turnQueue: q.queue })
+      q.active.add('sess-1')
+      q.queue.append('sess-1', '下一条')
+      expect(q.sent).toHaveLength(0)
+      q.active.delete('sess-1')
+      const finished = event()
+      finished.outcome = { ...finished.outcome!, verificationConfigured: true }
+      expect(settlement.handle(finished).status).toBe('settled')
+      await Promise.resolve()
+      expect(q.sent).toEqual([{ sessionId: 'sess-1', text: '下一条' }])
+    } finally {
+      for (const dir of q.tempDirs) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('首次 sessionLog 失败不派发排队项；补偿成功后下一轮只启动一次；重复终态不重复启动', async () => {
     vi.useFakeTimers()
     let firstFail = true
