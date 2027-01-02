@@ -39,6 +39,8 @@ import {
   REMOTE_PUSH,
   STORE_RECOVERY_IPC,
   SESSION_IPC,
+  type SessionHistoryPage,
+  type SessionHistoryPageQuery,
   SESSION_PUSH,
   PAGE_IPC,
   PAGE_NAV_IPC,
@@ -645,10 +647,14 @@ const api = {
     exportLogs: (code: string): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT_LOGS, code),
     environment: (): Promise<EnvironmentReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.ENVIRONMENT),
     rendererCpu: (): Promise<number | null> => ipcRenderer.invoke(DIAGNOSTICS_IPC.RENDERER_CPU),
+    reportRendererStats: (stats: Omit<import('@nioma/protocol').DiagnosticsRendererStats, 'updatedAt'>): Promise<boolean> =>
+      ipcRenderer.invoke(DIAGNOSTICS_IPC.RENDERER_STATS, stats),
     get: (): Promise<DiagnosticsReport> => ipcRenderer.invoke(DIAGNOSTICS_IPC.GET),
     copy: (): Promise<boolean> => ipcRenderer.invoke(DIAGNOSTICS_IPC.COPY),
     export: (): Promise<{ saved: boolean; path?: string }> =>
       ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT),
+    exportSnapshot: (): Promise<{ saved: boolean; path?: string }> =>
+      ipcRenderer.invoke(DIAGNOSTICS_IPC.EXPORT_SNAPSHOT),
   },
   services: {
     /** 当前启动的服务与监听端口（Agent 会话、内置终端与外部程序，外部不可停止）。 */
@@ -955,6 +961,8 @@ const api = {
       ipcRenderer.invoke(SESSION_IPC.REMOVE, id),
     history: (sessionId: string): Promise<TurnRecord[]> =>
       ipcRenderer.invoke(SESSION_IPC.HISTORY, sessionId),
+    historyPage: (input: SessionHistoryPageQuery): Promise<SessionHistoryPage | null> =>
+      ipcRenderer.invoke(SESSION_IPC.HISTORY_PAGE, input),
     changeHistory: (sessionId: string): Promise<ChangeHistoryEntry[]> =>
       ipcRenderer.invoke(SESSION_IPC.CHANGE_HISTORY, sessionId),
     restoreCheckpoint: (

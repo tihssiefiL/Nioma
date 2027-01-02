@@ -1,4 +1,5 @@
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path'
 import { mediaKindFromPath } from '@nioma/protocol'
@@ -25,11 +26,36 @@ export const IGNORED_DIRS = new Set([
 const MAX_ENTRIES = 2000
 const MAX_DEPTH = 6
 const MAX_PREVIEW_BYTES = 1_000_000
+const MAX_WRITE_BYTES = 2 * 1024 * 1024
 const MAX_IMPORT_FILES = 20
 const MAX_IMPORT_BYTES = 20 * 1024 * 1024
 const MAX_IMPORT_DIRS = 5
 const MAX_FOLDER_FILES = 200
 const MAX_FOLDER_BYTES = 200 * 1024 * 1024
+
+/** 流式计算文件 SHA-256，避免大文件整份读入内存。 */
+function hashFileSync(path: string): string {
+  const hash = createHash('sha256')
+  const fd = openSync(path, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    while (true) {
+      const read = readSync(fd, buffer, 0, buffer.length, null)
+      if (read <= 0) break
+      hash.update(buffer.subarray(0, read))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+export interface FileStat {
+  path: string
+  size: number
+  mtimeMs: number
+  sha256: string
+}
 
 function toPosix(path: string): string {
   return path.split(sep).join('/')
@@ -61,6 +87,39 @@ function relativeRequest(relPath: string): string {
 function isBinary(buffer: Buffer): boolean {
   const sample = buffer.subarray(0, 8000)
   return sample.includes(0)
+}
+
+/** 只读文件头部至多 maxBytes 字节，不把超大文件整份读入内存。 */
+function readPrefixSync(path: string, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0)
+  const fd = openSync(path, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(maxBytes)
+    let offset = 0
+    while (offset < maxBytes) {
+      const count = readSync(fd, buffer, offset, maxBytes - offset, null)
+      if (count <= 0) break
+      offset += count
+    }
+    return offset === maxBytes ? buffer : buffer.subarray(0, offset)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** 字节截断可能落在 UTF-8 多字节字符中间：丢弃尾部不完整序列，避免解码出 U+FFFD。 */
+function trimIncompleteUtf8Tail(buffer: Buffer): Buffer {
+  if (buffer.length === 0) return buffer
+  let lead = buffer.length - 1
+  let continuation = 0
+  while (lead >= 0 && continuation < 3 && (buffer[lead]! & 0xc0) === 0x80) {
+    lead -= 1
+    continuation += 1
+  }
+  if (lead < 0) return buffer
+  const byte = buffer[lead]!
+  const expected = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1
+  return buffer.length - lead < expected ? buffer.subarray(0, lead) : buffer
 }
 
 export class FileService {
@@ -122,6 +181,62 @@ export class FileService {
     mkdirSync(dirname(absolute), { recursive: true })
     assertInsideGrant(absolute, [grant])
     writeFileSync(absolute, '', { encoding: 'utf8', flag: 'wx' })
+    return this.read(root, toPosix(relative(root, absolute)))
+  }
+
+  /** 读取文件元信息与内容哈希，供多客户端乐观并发控制使用。 */
+  stat(projectRoot: string, relPath: string): FileStat {
+    const requested = relativeRequest(relPath)
+    const root = toReal(projectRoot)
+    const absolute = join(root, requested)
+    const grant = { root, mode: 'read' as const, source: 'project' as const, grantedAt: Date.now() }
+    assertInsideGrant(absolute, [grant])
+    if (!existsSync(absolute)) throw new Error('文件不存在，可能已被删除或撤销')
+    const info = lstatSync(absolute)
+    if (!info.isFile()) throw new Error('不是文件')
+    return {
+      path: toPosix(relative(root, absolute)),
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      sha256: hashFileSync(absolute),
+    }
+  }
+
+  /** 覆盖已有文本文件内容：先写同目录临时文件再原子替换，避免中断留下半截内容。 */
+  write(
+    projectRoot: string,
+    relPath: string,
+    content: string,
+    options: { expectedSha256?: string } = {},
+  ): FilePreview {
+    if (typeof content !== 'string') throw new Error('文件内容必须是字符串')
+    if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
+      throw new Error('文件内容过大，最多 2 MiB')
+    }
+    const requested = relativeRequest(relPath)
+
+    const root = toReal(projectRoot)
+    const absolute = join(root, requested)
+    const grant = { root, mode: 'write' as const, source: 'project' as const, grantedAt: Date.now() }
+    assertInsideGrant(absolute, [grant])
+    if (!existsSync(absolute)) throw new Error('文件不存在，请先创建')
+    if (!lstatSync(absolute).isFile()) throw new Error('只能写入文件，不能写入目录')
+
+    if (options.expectedSha256 !== undefined) {
+      if (!/^[0-9a-f]{64}$/i.test(options.expectedSha256)) throw new Error('参数 expectedSha256 无效')
+      if (hashFileSync(absolute) !== options.expectedSha256.toLowerCase()) {
+        throw new Error('FILE_WRITE_CONFLICT: 文件已被其他客户端修改，请重新读取后再写入')
+      }
+    }
+
+    const partial = `${absolute}.nioma-write-${process.pid}-${Date.now()}`
+    try {
+      writeFileSync(partial, content, { encoding: 'utf8', flag: 'wx' })
+      renameSync(partial, absolute)
+    } catch (error) {
+      try { unlinkSync(partial) } catch { /* 清理失败不掩盖原始错误 */ }
+      throw error
+    }
     return this.read(root, toPosix(relative(root, absolute)))
   }
 
@@ -327,16 +442,17 @@ export class FileService {
     }
 
     const truncated = stat.size > MAX_PREVIEW_BYTES
-    const buffer = readFileSync(absolute)
-    const sliced = truncated ? buffer.subarray(0, MAX_PREVIEW_BYTES) : buffer
+    // 只读取预览上限字节；大文件不再先整份 readFileSync 再截断。
+    const buffer = readPrefixSync(absolute, Math.min(stat.size, MAX_PREVIEW_BYTES))
 
-    if (isBinary(sliced)) {
+    if (isBinary(buffer)) {
       return { path: relPath, content: '', truncated, binary: true }
     }
 
+    const textBuffer = truncated ? trimIncompleteUtf8Tail(buffer) : buffer
     return {
       path: relPath,
-      content: sliced.toString('utf8'),
+      content: textBuffer.toString('utf8'),
       truncated,
       binary: false,
     }

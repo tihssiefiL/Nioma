@@ -415,7 +415,7 @@ describe('结算与任务计划闭环（真实 RunFinishedSettlement + SessionTa
     }
   }
 
-  it('任务计划未完成时结算结果不是完成，队列也不会按 done 放行', () => {
+  it('任务计划未完成时交付评分不是完成，但正常回复结束仍按 done 放行独立排队消息', () => {
     const { store } = makeStore()
     const items = store.plan(
       'sess-1',
@@ -434,7 +434,8 @@ describe('结算与任务计划闭环（真实 RunFinishedSettlement + SessionTa
     const result = settlement.handle(finish('run-1'))
     expect(result.status).toBe('settled')
     expect(observed.resultKind).toBe('plan-incomplete')
-    expect(observed.queueStatus).toBe('plan-incomplete')
+    // 5a12126 起：用户排队的是独立消息，正常结束即可继续；交付评分仍为 plan-incomplete。
+    expect(observed.queueStatus).toBe('done')
   })
 
   it('旧计划不绑定到新的独立问题：新问题正常完成', () => {

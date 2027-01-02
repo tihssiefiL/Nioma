@@ -48,9 +48,84 @@ export interface DiagnosticsReport {
     backgroundJobsRunning: number
     backgroundJobsTotal: number
     shells: number
+    /** Agent Runtime 自报内存（字节）；运行时未启动时省略。 */
+    agentMemory?: {
+      rss: number
+      heapTotal: number
+      heapUsed: number
+      external: number
+      arrayBuffers: number
+    }
   }
+  /** 搜索索引 worker 纯数字诊断（不含索引内容）。 */
+  searchIndex?: DiagnosticsSearchIndex
+  /** 启动阶段时间线（固定阶段名与数字，不含会话/路径/内容）。 */
+  startup?: { points: DiagnosticsStartupPoint[] }
+  /** 渲染层自报缓存/DOM 纯数字统计。 */
+  rendererStats?: DiagnosticsRendererStats
+  /** 执行记录存储的纯数字诊断（不触发惰性对账）。 */
+  executionRecords?: {
+    indexedRecords: number
+    cachedManifests: number
+    blobs: number
+    blobBytes: number
+    reconciled: boolean
+  }
+  /** 关键 IPC 通道的载荷字节估算（只含通道名与数字，不含内容）。 */
+  ipc?: { channels: DiagnosticsIpcChannel[] }
   errorCodes: DiagnosticsErrorCode[]
   recentFailures: DiagnosticsFailure[]
+}
+
+export interface DiagnosticsRendererStats {
+  chatCacheSize: number
+  chatCacheWeight: number
+  highlightEntries: number
+  heightCacheEntries: number
+  heightCacheSessions: number
+  domNodes: number
+  visibleMessages: number
+  updatedAt: number
+}
+
+export interface DiagnosticsStartupPoint {
+  phase: string
+  ms: number
+  rss: number
+  heapUsed: number
+  external: number
+  arrayBuffers: number
+}
+
+export interface DiagnosticsSearchIndex {
+  state: string
+  indexedSessions: number
+  staleSessions: number
+  pendingJobs: number
+  /** worker 是否处于活动状态（空闲关闭后为 false）。 */
+  active: boolean
+  /** 索引库文件字节数；文件不存在时省略。 */
+  dbBytes?: number
+  /** worker 线程自报内存（heap* 来自 worker isolate，rss 为进程级参考）。 */
+  workerMemory?: {
+    heapUsed: number
+    heapTotal: number
+    external: number
+    arrayBuffers: number
+    rss: number
+    /** 索引 SQLite 页数/页大小/缓存页上限（来自 PRAGMA 纯数字统计）。 */
+    sqlitePages?: number
+    sqlitePageSize?: number
+    sqliteCachePages?: number
+  }
+}
+
+export interface DiagnosticsIpcChannel {
+  channel: string
+  count: number
+  totalBytes: number
+  maxBytes: number
+  lastAt: number
 }
 
 // 仅供本地设置页使用，路径和变量不进入诊断摘要。
@@ -77,6 +152,10 @@ export interface TerminalLogSnapshot {
 
 export const DIAGNOSTICS_IPC = {
   RESOURCES: 'diagnostics:resources',
+  /** 渲染层上报缓存/DOM 纯数字统计（不含文本内容）。 */
+  RENDERER_STATS: 'diagnostics:renderer-stats',
+  /** 导出机器可读的诊断快照 JSON（供版本对比基线导入）。 */
+  EXPORT_SNAPSHOT: 'diagnostics:export-snapshot',
   EXPORT_RESOURCES: 'diagnostics:export-resources',
   /** 调用窗口渲染进程自上次采样以来的 CPU 百分比，首次结果仅作基线。 */
   RENDERER_CPU: 'diagnostics:renderer-cpu',
@@ -167,11 +246,31 @@ export const DIAGNOSTICS_SESSION_LIMIT = 50
 
 export type ResourceGroup = 'total' | 'main' | 'renderer' | 'agent'
 export type ResourceValues = Record<ResourceGroup, number>
+/** 单个进程样本（只含类型/分组与数字，不含命令行、路径或标题）。 */
+export interface ResourceProcessSample {
+  pid: number
+  type: string
+  group: 'main' | 'renderer' | 'agent' | 'terminal' | 'other'
+  memory: number // KiB，Electron 工作集
+  cpu: number // %
+}
+
+/** 主进程 JS 内存归因（KiB）；它是主进程 RSS 的一部分，不能与总计相加。 */
+export interface ResourceMainMemory {
+  heapUsed: number
+  heapTotal: number
+  external: number
+  arrayBuffers: number
+}
+
 export interface ResourcePoint {
   ts: number
   boot: number
   memory: ResourceValues // KiB，Electron 工作集
   cpu: ResourceValues // %
+  /** v2 可选：进程明细与主进程 JS 内存归因；旧数据/旧解析器忽略。 */
+  processes?: ResourceProcessSample[]
+  mainMemory?: ResourceMainMemory
 }
 export interface ResourceMarker {
   ts: number

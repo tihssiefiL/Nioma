@@ -191,11 +191,30 @@ export interface TurnThinking {
   text: string
 }
 
+/** 分页历史读取结果；与 SessionLog.SessionTurnsPage 同形。 */
+export interface SessionHistoryPage {
+  turns: TurnRecord[]
+  hasMore: boolean
+  branched: boolean
+  formatVersion: number
+  damagedLines: number
+}
+
+export interface SessionHistoryPageQuery {
+  sessionId: string
+  /** 每页轮次数（1–200，缺省 80）。 */
+  limit?: number
+  /** 取该轮次之前的更早一页；缺省取最近一页。不可见/缺失时由服务返回 null。 */
+  beforeTurnId?: string
+}
+
 export const SESSION_IPC = {
   LIST: 'session:list',
   CREATE: 'session:create',
   REMOVE: 'session:remove',
   HISTORY: 'session:history',
+  /** 分页读取当前分支历史（最近 N 轮 / 游标之前 N 轮），避免首载整份 turns 克隆。 */
+  HISTORY_PAGE: 'session:historyPage',
   /** Copy this conversation up to a turn into a new session (source unchanged). */
   FORK: 'session:fork',
   /**
@@ -325,7 +344,8 @@ export interface CheckpointRestoreResult {
 
 /** 改动历史条目：隐藏分支上的轮次也保留，避免回退后无法撤销文件改动。 */
 export interface ChangeHistoryEntry {
-  turn: TurnRecord
+  /** 改动历史只包含渲染需要的字段（不含正文/步骤/附件/思维链等大对象）。 */
+  turn: Pick<TurnRecord, 'id' | 'input' | 'status' | 'startedAt' | 'finishedAt' | 'changes'>
   /** 该轮不在当前对话分支上（已被回退隐藏）。 */
   hidden: boolean
 }

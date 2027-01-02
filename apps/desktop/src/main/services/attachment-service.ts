@@ -26,6 +26,7 @@ import type {
 import { getConfigDir } from '../config-paths'
 import { writeJsonFileAtomic } from '../storage/safe-file'
 import { FileService } from './file-service'
+import type { OptimizedImage } from './image-optimizer'
 import { assertInsideGrant } from './workspace'
 import { withStorageTransactionAt } from '../storage/prototype/write-coordinator'
 
@@ -243,18 +244,39 @@ function detectImageMime(name: string, data: Buffer): string | undefined {
   return detectImageSignature(data) ?? IMAGE_MIME_BY_EXTENSION[extname(name).toLowerCase()]
 }
 
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+/**
+ * 校验标准 base64 是否规范编码（无多余尾位、填充位置正确），不重新编码整份
+ * 数据。旧实现用 `data.toString('base64') === value` 校验，大图片/大附件会额外
+ * 分配一份完整的 base64 字符串（10MB 图片约多 13MB 峰值）。
+ * 调用前必须已通过字符集/长度/填充数量检查。
+ */
+function isCanonicalBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false
+  if (value.endsWith('==')) {
+    if (value.length < 4) return false
+    const last = BASE64_ALPHABET.indexOf(value[value.length - 3]!)
+    return last >= 0 && (last & 0x0f) === 0
+  }
+  if (value.endsWith('=')) {
+    if (value.length < 4) return false
+    const last = BASE64_ALPHABET.indexOf(value[value.length - 2]!)
+    return last >= 0 && (last & 0x03) === 0
+  }
+  return true
+}
+
 function decodeBase64Image(value: string): Buffer {
   if (typeof value !== 'string' || !value) throw new Error('图片数据不能为空')
   // Reject before allocation when the encoded payload cannot possibly fit.
   if (value.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4) {
     throw new Error('图片不能超过 10MB')
   }
-  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || !isCanonicalBase64(value)) {
     throw new Error('图片 base64 数据无效')
   }
-  const data = Buffer.from(value, 'base64')
-  if (data.toString('base64') !== value) throw new Error('图片 base64 数据无效')
-  return data
+  return Buffer.from(value, 'base64')
 }
 
 function decodeBase64File(value: string): Buffer {
@@ -263,12 +285,10 @@ function decodeBase64File(value: string): Buffer {
   if (value.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) {
     throw new Error('文件不能超过 20MB')
   }
-  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || !isCanonicalBase64(value)) {
     throw new Error('附件 base64 数据无效')
   }
-  const data = Buffer.from(value, 'base64')
-  if (data.toString('base64') !== value) throw new Error('附件 base64 数据无效')
-  return data
+  return Buffer.from(value, 'base64')
 }
 
 const MIME_PATTERN = /^[\w.+-]+\/[\w.+-]+$/
@@ -277,8 +297,17 @@ function isBinary(data: Buffer): boolean {
   return data.includes(0) || !isUtf8(data)
 }
 
-function isTextAttachment(attachment: AttachmentInfo, data: Buffer): boolean {
-  if (attachment.kind !== 'file' || isBinary(data)) return false
+/** 前缀读取可能落在 UTF-8 多字节字符中间：回退至多 3 个字节再判定。 */
+function isBinaryPrefix(data: Buffer): boolean {
+  if (data.includes(0)) return true
+  if (isUtf8(data)) return false
+  for (let cut = 1; cut <= 3 && cut < data.length; cut += 1) {
+    if (isUtf8(data.subarray(0, data.length - cut))) return false
+  }
+  return true
+}
+
+function isTextAttachmentMetadata(attachment: AttachmentInfo): boolean {
   return (
     attachment.mimeType.startsWith('text/') ||
     TEXTUAL_MIME_TYPES.has(attachment.mimeType) ||
@@ -322,11 +351,14 @@ function isAttachmentInfo(value: unknown): value is AttachmentInfo {
   )
 }
 
+export type AttachmentImageOptimizer = (input: { data: Buffer; mimeType: string }) => OptimizedImage | null
+
 export class AttachmentService {
   constructor(
     private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
     private readonly fileService: FileService = new FileService(),
     private readonly persistence?: AttachmentPersistence,
+    private readonly imageOptimizer?: AttachmentImageOptimizer,
   ) {}
 
   /** 是否处于加密持久化模式（不向渲染层/第三方工具提供明文物理路径）。 */
@@ -925,6 +957,42 @@ export class AttachmentService {
   }
 
   private materialize(sessionId: string, attachment: AttachmentInfo): RuntimeAttachment {
+    const sizeKind = attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file'
+    if (attachment.kind !== 'image') {
+      // 非图片附件：运行时只需要路径；文本附件只读内联上限所需的前缀，
+      // 不再为了判定是否文本而整份读入大文件。
+      let runtimePath: string
+      if (this.persistence) {
+        try {
+          if (!this.persistence.blobExists(sessionId, attachment.id)) {
+            throw new AttachmentStorageError('ATTACHMENT_MISSING', '附件密文不存在')
+          }
+        } catch (error) {
+          throw persistenceError(error)
+        }
+        runtimePath = this.virtualPathFor(sessionId, attachment)
+      } else {
+        const path = this.uploadPath(sessionId, attachment)
+        const stat = lstatSync(path)
+        if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
+        this.assertSize(stat.size, sizeKind)
+        runtimePath = path
+      }
+      const runtime: RuntimeAttachment = { ...attachment, path: runtimePath }
+      if (attachment.kind !== 'file' || !isTextAttachmentMetadata(attachment)) return runtime
+      const truncated = attachment.size > MAX_INLINE_TEXT_BYTES
+      const prefixLength = truncated
+        ? Math.min(attachment.size, MAX_INLINE_TEXT_BYTES + 4)
+        : attachment.size
+      const data = this.readRange(sessionId, attachment.id, 0, prefixLength)
+      if (truncated ? isBinaryPrefix(data) : isBinary(data)) return runtime
+      return {
+        ...runtime,
+        text: data.subarray(0, MAX_INLINE_TEXT_BYTES).toString('utf8'),
+        truncated,
+      }
+    }
+
     let data: Buffer
     let runtimePath: string
     if (this.persistence) {
@@ -942,28 +1010,21 @@ export class AttachmentService {
       const path = this.uploadPath(sessionId, attachment)
       const stat = lstatSync(path)
       if (!stat.isFile()) throw new Error('附件落盘文件不是普通文件')
-      this.assertSize(
-        stat.size,
-        attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
-      )
+      this.assertSize(stat.size, sizeKind)
       data = readFileSync(path)
       runtimePath = path
     }
-    this.assertSize(
-      data.length,
-      attachment.kind === 'image' ? 'image' : attachment.source === 'paste' ? 'paste' : 'file',
-    )
-    const runtime: RuntimeAttachment = { ...attachment, path: runtimePath }
-
-    if (attachment.kind === 'image') return { ...runtime, data: data.toString('base64') }
-    if (!isTextAttachment(attachment, data)) return runtime
-
-    const truncated = data.length > MAX_INLINE_TEXT_BYTES
-    return {
-      ...runtime,
-      text: data.subarray(0, MAX_INLINE_TEXT_BYTES).toString('utf8'),
-      truncated,
+    this.assertSize(data.length, sizeKind)
+    let inlineData = data
+    if (this.imageOptimizer) {
+      try {
+        const optimized = this.imageOptimizer({ data, mimeType: attachment.mimeType })
+        if (optimized && optimized.data.length > 0) inlineData = optimized.data
+      } catch {
+        // 图片优化失败不能阻断发送：回退原图。
+      }
     }
+    return { ...attachment, path: runtimePath, data: inlineData.toString('base64') }
   }
 
   private load(sessionId: string): AttachmentInfo[] {

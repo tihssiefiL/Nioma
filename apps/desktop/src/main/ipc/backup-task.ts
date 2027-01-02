@@ -1,4 +1,3 @@
-import { app, ipcMain, BrowserWindow } from 'electron'
 import { resolve } from 'node:path'
 import {
   BACKUP_TASK_IPC,
@@ -6,10 +5,10 @@ import {
   type BackupTaskSnapshot,
   type BackupTaskStartInput,
 } from '@nioma/protocol'
-import { BackupTaskManager } from '../storage/backup-task-manager'
-import { createElectronBackupTaskSpawner } from '../storage/backup-task-electron'
+import { BackupTaskManager, type BackupTaskSpawner } from '../storage/backup-task-manager'
 import type { BackupTaskSpec } from '../storage/backup-task-worker'
 import { toReal } from '../services/workspace'
+import type { CoreIpcRouter } from '../core/ipc-router'
 
 const KEYRING_ACCOUNT = 'nioma-encryption-experiment'
 const HEX_KEY = /^[0-9a-fA-F]{64}$/
@@ -19,8 +18,8 @@ const HEX_KEY = /^[0-9a-fA-F]{64}$/
  * 正式安装与普通开发模式不注册这些 IPC，也不存在任意路径任务执行入口。
  */
 export function backupTaskTestModeEnabled(
-  env: NodeJS.ProcessEnv = process.env,
-  packaged: boolean = app.isPackaged,
+  env: NodeJS.ProcessEnv,
+  packaged: boolean,
 ): boolean {
   if (packaged) return false
   if (env.NIOMA_ENCRYPTION_EXPERIMENT !== '1') return false
@@ -29,10 +28,11 @@ export function backupTaskTestModeEnabled(
 }
 
 export function createBackupTaskTestManager(options: {
+  spawn: BackupTaskSpawner
   onEvent?: (snapshot: BackupTaskSnapshot) => void
-} = {}): BackupTaskManager {
+}): BackupTaskManager {
   return new BackupTaskManager({
-    spawn: createElectronBackupTaskSpawner(),
+    spawn: options.spawn,
     ...(options.onEvent ? { onEvent: options.onEvent } : {}),
   })
 }
@@ -56,25 +56,27 @@ function assertTestPath(value: unknown, home: string, label: string): string {
 
 export function registerBackupTaskTestIpc(
   manager: BackupTaskManager,
+  router: CoreIpcRouter,
+  packaged: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  if (!backupTaskTestModeEnabled(env)) {
+  if (!backupTaskTestModeEnabled(env, packaged)) {
     throw new Error('后台备份测试入口仅在隔离实验模式下可用')
   }
   const home = env.NIOMA_HOME ?? ''
   const envRootKey = env.NIOMA_ENCRYPTION_EXPERIMENT_TEST_KEY ?? ''
   if (!home) throw new Error('隔离测试缺少 NIOMA_HOME')
 
-  ipcMain.handle(BACKUP_TASK_IPC.LIST, () => manager.list())
-  ipcMain.handle(BACKUP_TASK_IPC.STATUS, (_event, taskId: unknown) => {
+  router.handle(BACKUP_TASK_IPC.LIST, () => manager.list())
+  router.handle(BACKUP_TASK_IPC.STATUS, (_event, taskId: unknown) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('任务 ID 无效')
     return manager.get(taskId)
   })
-  ipcMain.handle(BACKUP_TASK_IPC.CANCEL, (_event, taskId: unknown) => {
+  router.handle(BACKUP_TASK_IPC.CANCEL, (_event, taskId: unknown) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('任务 ID 无效')
     return manager.cancel(taskId)
   })
-  ipcMain.handle(BACKUP_TASK_IPC.START, (_event, input: unknown) => {
+  router.handle(BACKUP_TASK_IPC.START, (_event, input: unknown) => {
     if (typeof input !== 'object' || input === null) throw new Error('任务参数无效')
     const raw = input as Partial<BackupTaskStartInput>
     if (!isBackupTaskKind(raw.kind)) throw new Error('任务类型无效')
@@ -103,18 +105,16 @@ export function registerBackupTaskTestIpc(
     }
     return manager.start(raw.kind, spec)
   })
-  ipcMain.handle(BACKUP_TASK_IPC.TEST_KILL, (_event, taskId: unknown) => {
+  router.handle(BACKUP_TASK_IPC.TEST_KILL, (_event, taskId: unknown) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('任务 ID 无效')
     return manager.testKillWorker(taskId)
   })
-  ipcMain.handle(BACKUP_TASK_IPC.TEST_INFO, (_event, taskId: unknown) => {
+  router.handle(BACKUP_TASK_IPC.TEST_INFO, (_event, taskId: unknown) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('任务 ID 无效')
     return manager.testInspect(taskId)
   })
 }
 
-export function broadcastBackupTaskEvent(snapshot: BackupTaskSnapshot): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(BACKUP_TASK_IPC.EVENT, snapshot)
-  }
+export function broadcastBackupTaskEvent(snapshot: BackupTaskSnapshot, router: CoreIpcRouter): void {
+  router.broadcast(BACKUP_TASK_IPC.EVENT, snapshot)
 }

@@ -1,6 +1,6 @@
-import { BrowserWindow, ipcMain } from 'electron'
 import { SEARCH_INDEX_IPC, SEARCH_INDEX_PUSH, type SearchIndexStatus } from '@nioma/protocol'
 import type { SearchIndexService } from '../services/search-index-service'
+import type { CoreIpcRouter } from '../core/ipc-router'
 
 /**
  * 搜索索引的状态 / 重建 IPC（P1）。
@@ -9,14 +9,12 @@ import type { SearchIndexService } from '../services/search-index-service'
  * 查询与用量默认静默回退，不依赖本入口；状态变化按服务节流后的
  * `onStatus` 推给所有窗口（`SEARCH_INDEX_PUSH.STATUS`），本轮不做 UI。
  */
-export function registerSearchIndexIpc(service: SearchIndexService): void {
-  ipcMain.handle(SEARCH_INDEX_IPC.STATUS, (): SearchIndexStatus => service.status())
-  ipcMain.handle(SEARCH_INDEX_IPC.REBUILD, async (): Promise<void> => {
+export function registerSearchIndexIpc(service: SearchIndexService, router: CoreIpcRouter): void {
+  router.handle(SEARCH_INDEX_IPC.STATUS, (): SearchIndexStatus => service.status())
+  router.handle(SEARCH_INDEX_IPC.REBUILD, async (): Promise<void> => {
     await service.rebuild()
   })
   service.onStatus((status) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send(SEARCH_INDEX_PUSH.STATUS, status)
-    }
+    router.broadcast(SEARCH_INDEX_PUSH.STATUS, status)
   })
 }

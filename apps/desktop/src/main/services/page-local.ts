@@ -1,7 +1,7 @@
 /**
  * 本地页面加载的纯逻辑：路径解析 + token 表。
  *
- * 不 import Electron —— 真正的 `protocol.handle` 接线在 `page-protocol.ts`，
+ * 不 import Electron —— 真正的 `protocol.handle` 接线在 `ipc/electron-page-protocol.ts`，
  * 这里全部可以在 vitest 里直接跑。
  *
  * URL 里只有一次性 token，主进程查表还原

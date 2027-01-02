@@ -1,4 +1,3 @@
-import { app, net } from 'electron'
 import { createWriteStream } from 'node:fs'
 import { mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -38,10 +37,17 @@ export function clearPushChannel(): void {
   if (active) active.push = () => undefined
 }
 
+export interface UpdateDownloadRuntime {
+  fetch: (url: string, init?: RequestInit) => Promise<Response>
+  downloadsDir: string
+}
+
 export interface DownloadInput {
   url: string
   assetName: string
   push: (push: UpdateDownloadPush) => void
+  /** 平台能力：网络请求与下载目录（Electron 壳/Headless 注入）。 */
+  runtime: UpdateDownloadRuntime
 }
 
 export interface DownloadHandle {
@@ -66,7 +72,7 @@ export function startDownload(input: DownloadInput): DownloadHandle | null {
   const done = (async (): Promise<void> => {
     const total = 0
     try {
-      const response = await net.fetch(input.url, {
+      const response = await input.runtime.fetch(input.url, {
         headers: { Accept: 'application/octet-stream' },
         signal: AbortSignal.timeout(600_000),
       })
@@ -74,7 +80,7 @@ export function startDownload(input: DownloadInput): DownloadHandle | null {
         throw new Error(`下载地址返回了 ${response.status}`)
       }
 
-      const downloadsDir = app.getPath('downloads')
+      const downloadsDir = input.runtime.downloadsDir
       await mkdir(downloadsDir, { recursive: true })
       // 先写临时名，成功后改名：中断的半成品不会被当成完整安装包。
       const target = join(downloadsDir, input.assetName)

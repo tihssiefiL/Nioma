@@ -258,6 +258,8 @@ export type {
   TurnInteraction,
   TurnPlan,
   TurnRecord,
+  SessionHistoryPage,
+  SessionHistoryPageQuery,
   TurnThinking,
 } from './session'
 export type {
@@ -498,10 +500,16 @@ export {
 export type {
   DiagnosticsErrorCode,
   DiagnosticsFailure,
+  DiagnosticsIpcChannel,
+  DiagnosticsSearchIndex,
+  DiagnosticsStartupPoint,
+  DiagnosticsRendererStats,
   EnvironmentReport,
   TerminalLogEntry,
   TerminalLogSnapshot,
   DiagnosticsReport,
+  ResourceProcessSample,
+  ResourceMainMemory,
   UpdateCheckResult,
   UpdateInstallerAsset,
   UpdateDownloadPush,

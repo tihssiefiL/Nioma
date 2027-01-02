@@ -133,3 +133,33 @@ describe('SessionTaskStore', () => {
     expect(raw.items[0].sessionId).toBe('s1')
   })
 })
+
+describe('最终汇报步骤', () => {
+  const event = { kind: 'event', type: 'run.finished', sessionId: 's1', runId: 'r1', status: 'done', text: '已完成验证。' } as const
+
+  it('结算前同步更新摘要与持久化进度，支持撤销', () => {
+    const { tasks } = makeStore()
+    const plan = tasks.plan('s1', ['验证', '输出最终简洁汇报'], event)
+    tasks.setStatus('s1', plan[0]!.id, 'completed')
+    tasks.setStatus('s1', plan[1]!.id, 'in_progress')
+    const bound = tasks.planForRun('s1', 'r1')
+    expect(tasks.completeFinalReply(event, bound)).toBe(true)
+    expect(bound[1]?.status).toBe('completed')
+    expect(tasks.progress('s1').completed).toBe(2)
+    expect(tasks.completeFinalReply(event, bound)).toBe(false)
+    expect(tasks.rollbackTurn('s1', 'r1')).toBe(1)
+  })
+
+  it('保留中断、空答复、其他轮次、未验证工作和复合步骤', () => {
+    const { tasks } = makeStore()
+    const plan = tasks.plan('s1', ['最终汇报'], event)
+    expect(tasks.completeFinalReply({ ...event, status: 'stopped' }, plan)).toBe(false)
+    expect(tasks.completeFinalReply({ ...event, text: ' ' }, plan)).toBe(false)
+    expect(tasks.completeFinalReply({ ...event, runId: 'other' }, plan)).toBe(false)
+    const mixed = tasks.plan('s1', ['运行测试并输出最终汇报'], event)
+    expect(tasks.completeFinalReply(event, mixed)).toBe(false)
+    const unfinished = tasks.plan('s1', ['验证', '最终汇报'], event)
+    tasks.setStatus('s1', unfinished[1]!.id, 'in_progress')
+    expect(tasks.completeFinalReply(event, tasks.list('s1'))).toBe(false)
+  })
+})

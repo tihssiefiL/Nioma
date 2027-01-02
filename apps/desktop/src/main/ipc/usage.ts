@@ -1,4 +1,3 @@
-import { ipcMain } from 'electron'
 import {
   USAGE_IPC,
   isUsageRange,
@@ -7,6 +6,7 @@ import {
   type UsageSummary,
 } from '@nioma/protocol'
 import type { UsageService } from '../services/usage-service'
+import type { CoreIpcRouter } from '../core/ipc-router'
 
 function parseQuery(raw: unknown): UsageQuery {
   const value = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
@@ -25,8 +25,8 @@ function parseQuery(raw: unknown): UsageQuery {
  *
  * 回填与聚合都在服务里完成；这里只校验参数形状，避免渲染层塞进无界对象。
  */
-export function registerUsageIpc(service: UsageService): void {
-  ipcMain.handle(USAGE_IPC.SUMMARY, async (_event, raw: unknown): Promise<UsageSummary> => {
+export function registerUsageIpc(service: UsageService, router: CoreIpcRouter): void {
+  router.handle(USAGE_IPC.SUMMARY, async (_event, raw: unknown): Promise<UsageSummary> => {
     const query = parseQuery(raw)
     return await service.summary(query)
   })

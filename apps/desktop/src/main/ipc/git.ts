@@ -1,6 +1,5 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { ipcMain, dialog } from 'electron'
 import { GIT_IPC } from '@nioma/protocol'
 import type {
   GitCheckoutInput,
@@ -19,6 +18,7 @@ import type { GitPrefsStore } from '../services/git-prefs-store'
 import type { GitDraftStore } from '../services/git-draft-store'
 import { GitTools } from '../services/git-tools'
 import type { GitService } from '../services/git-service'
+import { trackIpcResult } from '../services/ipc-metrics'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import {
   assertWorkspaceActive,
@@ -29,6 +29,8 @@ import {
   isWorkspacePending,
   workspaceRootOf,
 } from '../services/workspace-authorization'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 function assertText(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${field}不能为空`)
@@ -48,8 +50,14 @@ export function registerGitIpc(
   prefs: GitPrefsStore,
   onProjectsChanged: () => void,
   sessionRunning: (id: string) => boolean,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
   drafts?: GitDraftStore,
 ): void {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
+
   /**
    * 解析 Git 操作目标并执行当前安装的工作区授权判定。
    *
@@ -89,7 +97,7 @@ export function registerGitIpc(
   const readTarget = (projectId: unknown): string => gitTarget(projectId, 'read')
   const writeTarget = (projectId: unknown): string => gitTarget(projectId, 'write')
 
-  ipcMain.handle(GIT_IPC.REPOSITORIES, async (_event, id: string) => {
+  handle(GIT_IPC.REPOSITORIES, async (_event, id: string) => {
     const project = store.getProject(assertText(id, '项目'))
     if (!project) throw new Error('项目不存在')
     assertWorkspaceActive(project, '查看 Git 仓库')
@@ -120,16 +128,16 @@ export function registerGitIpc(
     })
   }
 
-  ipcMain.handle(GIT_IPC.OVERVIEW, (_event, id: string) => tools.overview(readTarget(id), projects()))
-  ipcMain.handle(GIT_IPC.INSPECT, (_event, id: string, input: GitInspection) => tools.inspect(readTarget(id), input))
-  ipcMain.handle(GIT_IPC.CONFLICT, (_event, id: string, path: string) =>
+  handle(GIT_IPC.OVERVIEW, (_event, id: string) => tools.overview(readTarget(id), projects()))
+  handle(GIT_IPC.INSPECT, (_event, id: string, input: GitInspection) => tools.inspect(readTarget(id), input))
+  handle(GIT_IPC.CONFLICT, (_event, id: string, path: string) =>
     tools.conflict(readTarget(id), assertText(path, '路径')))
-  ipcMain.handle(GIT_IPC.SUGGEST_MERGE, async (_event, id: string, path: string, revision: string) => {
+  handle(GIT_IPC.SUGGEST_MERGE, async (_event, id: string, path: string, revision: string) => {
     const conflict = await tools.conflict(readTarget(id), assertText(path, '路径'))
     if (conflict.revision !== revision) throw new Error('冲突已变化，请重新打开文件')
     return messages.suggestMerge(conflict, prefs.get())
   })
-  ipcMain.handle(GIT_IPC.ACTION, async (_event, id: string, input: GitAction, head: string, branch: string) => {
+  handle(GIT_IPC.ACTION, async (_event, id: string, input: GitAction, head: string, branch: string) => {
     const root = writeTarget(id)
     if (!input || typeof input !== 'object') throw new Error('参数错误')
     if (store.listSessions(id.split('/')[0]!).some((s) => sessionRunning(s.id))) throw new Error('项目有运行中的会话，请等待任务结束')
@@ -141,13 +149,16 @@ export function registerGitIpc(
     return result
   })
 
-  ipcMain.handle(GIT_IPC.STATUS, (_event, projectId: unknown) => git.status(readTarget(projectId)))
+  handle(GIT_IPC.STATUS, (_event, projectId: unknown) => git.status(readTarget(projectId)))
 
-  ipcMain.handle(GIT_IPC.DIFF, (_event, projectId: unknown, path: unknown, staged: unknown) =>
-    git.diff(readTarget(projectId), assertText(path, '路径'), staged === true),
+  handle(GIT_IPC.DIFF, async (_event, projectId: unknown, path: unknown, staged: unknown) =>
+    trackIpcResult(
+      GIT_IPC.DIFF,
+      await git.diff(readTarget(projectId), assertText(path, '路径'), staged === true),
+    ),
   )
 
-  ipcMain.handle(GIT_IPC.APPLY_HUNK, (_event, projectId: unknown, input: GitHunkInput) => {
+  handle(GIT_IPC.APPLY_HUNK, (_event, projectId: unknown, input: GitHunkInput) => {
     if (!input || !['stage', 'unstage', 'discard'].includes(input.action) ||
         !Number.isSafeInteger(input.index) || input.index < 0) throw new Error('参数错误')
     assertText(input.path, '路径')
@@ -155,47 +166,47 @@ export function registerGitIpc(
     return git.applyHunk(writeTarget(projectId), input)
   })
 
-  ipcMain.handle(GIT_IPC.REVIEW_STAGED, (_event, projectId: unknown) =>
+  handle(GIT_IPC.REVIEW_STAGED, (_event, projectId: unknown) =>
     messages.reviewStaged(readTarget(projectId), prefs.get()),
   )
 
-  ipcMain.handle(GIT_IPC.STAGE, (_event, projectId: unknown, paths: unknown) =>
+  handle(GIT_IPC.STAGE, (_event, projectId: unknown, paths: unknown) =>
     git.stage(writeTarget(projectId), pathsArg(paths)),
   )
 
-  ipcMain.handle(GIT_IPC.UNSTAGE, (_event, projectId: unknown, paths: unknown) =>
+  handle(GIT_IPC.UNSTAGE, (_event, projectId: unknown, paths: unknown) =>
     git.unstage(writeTarget(projectId), pathsArg(paths)),
   )
 
-  ipcMain.handle(GIT_IPC.STAGE_ALL, (_event, projectId: unknown) => git.stageAll(writeTarget(projectId)))
+  handle(GIT_IPC.STAGE_ALL, (_event, projectId: unknown) => git.stageAll(writeTarget(projectId)))
 
-  ipcMain.handle(GIT_IPC.UNSTAGE_ALL, (_event, projectId: unknown) =>
+  handle(GIT_IPC.UNSTAGE_ALL, (_event, projectId: unknown) =>
     git.unstageAll(writeTarget(projectId)),
   )
 
-  ipcMain.handle(GIT_IPC.DISCARD, (_event, projectId: unknown, path: unknown) =>
+  handle(GIT_IPC.DISCARD, (_event, projectId: unknown, path: unknown) =>
     git.discard(writeTarget(projectId), assertText(path, '路径')),
   )
 
-  ipcMain.handle(GIT_IPC.COMMIT, (_event, projectId: unknown, input: unknown) => {
+  handle(GIT_IPC.COMMIT, (_event, projectId: unknown, input: unknown) => {
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     const value = input as GitCommitInput
     assertText(value.message, '提交信息')
     return git.commit(writeTarget(projectId), value, prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.PLAN_SPLIT, (_event, projectId: unknown, useModel: unknown) =>
+  handle(GIT_IPC.PLAN_SPLIT, (_event, projectId: unknown, useModel: unknown) =>
     messages.planSplit(readTarget(projectId), useModel === true, prefs.get()),
   )
 
-  ipcMain.handle(GIT_IPC.COMMIT_SPLIT, (_event, projectId: unknown, plan: GitSplitPlan) =>
+  handle(GIT_IPC.COMMIT_SPLIT, (_event, projectId: unknown, plan: GitSplitPlan) =>
     git.commitSplit(writeTarget(projectId), plan, prefs.get()),
   )
 
-  ipcMain.handle(GIT_IPC.WORKTREE, async (_event, projectId: unknown, value: unknown) => {
+  handle(GIT_IPC.WORKTREE, async (_event, projectId: unknown, value: unknown) => {
     const branch = assertText(value, '分支名')
     const source = writeTarget(projectId)
-    const pick = await dialog.showOpenDialog({
+    const pick = await dialogs.showOpenDialog({
       title: '选择独立工作区的存放位置',
       buttonLabel: '在这里新建工作区',
       properties: ['openDirectory', 'createDirectory'],
@@ -208,70 +219,72 @@ export function registerGitIpc(
     return project
   })
 
-  ipcMain.handle(GIT_IPC.LOG, (_event, projectId: unknown, limit: unknown, allBranches: unknown) =>
+  handle(GIT_IPC.LOG, (_event, projectId: unknown, limit: unknown, allBranches: unknown) =>
     git.log(readTarget(projectId), typeof limit === 'number' ? limit : undefined, allBranches === true),
   )
 
-  ipcMain.handle(GIT_IPC.COMMIT_DETAIL, (_event, projectId: unknown, hash: unknown) =>
+  handle(GIT_IPC.COMMIT_DETAIL, (_event, projectId: unknown, hash: unknown) =>
     git.commitDetail(readTarget(projectId), assertText(hash, '提交号')),
   )
 
-  ipcMain.handle(GIT_IPC.BRANCHES, (_event, projectId: unknown) =>
+  handle(GIT_IPC.BRANCHES, (_event, projectId: unknown) =>
     git.branches(readTarget(projectId)),
   )
 
-  ipcMain.handle(GIT_IPC.CHECKOUT, (_event, projectId: unknown, input: unknown) => {
+  handle(GIT_IPC.CHECKOUT, (_event, projectId: unknown, input: unknown) => {
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     return git.checkout(writeTarget(projectId), input as GitCheckoutInput)
   })
 
-  ipcMain.handle(GIT_IPC.REMOTES, (_event, projectId: unknown) => git.remotes(readTarget(projectId)))
+  handle(GIT_IPC.REMOTES, (_event, projectId: unknown) => git.remotes(readTarget(projectId)))
 
-  ipcMain.handle(GIT_IPC.FETCH, (_event, projectId: unknown) => git.fetch(writeTarget(projectId)))
+  handle(GIT_IPC.FETCH, (_event, projectId: unknown) => git.fetch(writeTarget(projectId)))
 
-  ipcMain.handle(GIT_IPC.PULL, (_event, projectId: unknown, input: unknown) => {
+  handle(GIT_IPC.PULL, (_event, projectId: unknown, input: unknown) => {
     const value = (typeof input === 'object' && input !== null ? input : {}) as GitPullInput
     return git.pull(writeTarget(projectId), value, prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.PUSH, (_event, projectId: unknown, input: unknown) => {
+  handle(GIT_IPC.PUSH, (_event, projectId: unknown, input: unknown) => {
     const value = (typeof input === 'object' && input !== null ? input : {}) as GitPushInput
     return git.push(writeTarget(projectId), value, prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.INIT, (_event, projectId: unknown) => {
+  handle(GIT_IPC.INIT, (_event, projectId: unknown) => {
     if (typeof projectId !== 'string' || projectId.includes('/')) throw new Error('只能初始化项目根目录')
     return git.init(writeTarget(projectId))
   })
 
-  ipcMain.handle(GIT_IPC.GENERATE_MESSAGE, (_event, projectId: unknown, input: unknown) => {
+  handle(GIT_IPC.GENERATE_MESSAGE, (_event, projectId: unknown, input: unknown) => {
     const value = (typeof input === 'object' && input !== null ? input : {}) as GitGenerateMessageInput
     return messages.suggest(readTarget(projectId), value.scope ?? 'auto', prefs.get())
   })
 
-  ipcMain.handle(GIT_IPC.PREFS_GET, (): GitPreferences => prefs.get())
+  handle(GIT_IPC.PREFS_GET, (): GitPreferences => prefs.get())
 
-  ipcMain.handle(GIT_IPC.PREFS_SET, (_event, patch: unknown): GitPreferences => {
+  handle(GIT_IPC.PREFS_SET, (_event, patch: unknown): GitPreferences => {
     if (typeof patch !== 'object' || patch === null) throw new Error('参数错误')
     return prefs.set(patch as Partial<GitPreferences>)
   })
 
-  if (typeof ipcMain.on === 'function') {
-    ipcMain.on(GIT_IPC.DRAFTS_GET_SYNC, (event) => {
-      try {
-        event.returnValue = drafts?.all() ?? {}
-      } catch {
-        event.returnValue = {}
-      }
-    })
-    ipcMain.on(GIT_IPC.DRAFT_SET_SYNC, (event, projectId: unknown, draft: unknown) => {
-      try {
-        if (!drafts) return void (event.returnValue = { ok: false })
-        drafts.set(typeof projectId === 'string' ? projectId : '', draft)
-        event.returnValue = { ok: true }
-      } catch (error) {
-        event.returnValue = { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-    })
-  }
+  router.on(GIT_IPC.DRAFTS_GET_SYNC, (event) => {
+    const ev = event as { returnValue?: unknown } | null
+    if (!ev) return
+    try {
+      ev.returnValue = drafts?.all() ?? {}
+    } catch {
+      ev.returnValue = {}
+    }
+  })
+  router.on(GIT_IPC.DRAFT_SET_SYNC, (event, projectId: unknown, draft: unknown) => {
+    const ev = event as { returnValue?: unknown } | null
+    if (!ev) return
+    try {
+      if (!drafts) return void (ev.returnValue = { ok: false })
+      drafts.set(typeof projectId === 'string' ? projectId : '', draft)
+      ev.returnValue = { ok: true }
+    } catch (error) {
+      ev.returnValue = { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
 }

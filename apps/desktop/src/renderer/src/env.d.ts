@@ -473,9 +473,11 @@ declare global {
         exportLogs(code: string): Promise<boolean>
         environment(): Promise<EnvironmentReport>
         rendererCpu(): Promise<number | null>
+        reportRendererStats(stats: Omit<import('@nioma/protocol').DiagnosticsRendererStats, 'updatedAt'>): Promise<boolean>
         get(): Promise<DiagnosticsReport>
         copy(): Promise<boolean>
         export(): Promise<{ saved: boolean; path?: string }>
+        exportSnapshot(): Promise<{ saved: boolean; path?: string }>
       }
       services: {
         /** 当前启动的服务与监听端口（Agent 会话、内置终端与外部程序，外部不可停止）。 */
@@ -552,6 +554,7 @@ declare global {
         /** 移除会话；需求分析的主会话会连同名下子会话一起移除。 */
         remove(id: string): Promise<SessionRemoveResult>
         history(sessionId: string): Promise<TurnRecord[]>
+        historyPage(input: import('@nioma/protocol').SessionHistoryPageQuery): Promise<import('@nioma/protocol').SessionHistoryPage | null>
         changeHistory(sessionId: string): Promise<ChangeHistoryEntry[]>
         restoreCheckpoint(
           sessionId: string,

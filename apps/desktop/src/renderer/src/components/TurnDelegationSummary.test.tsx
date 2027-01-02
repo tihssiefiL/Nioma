@@ -112,3 +112,17 @@ describe('TurnDelegationSummary', () => {
     expect(badge.textContent).toContain('协作')
   })
 })
+
+it('历史批次中两份部分报告和两次超时不重复计为失败', () => {
+  const display = describeDelegationSummary({
+    ...base,
+    children: [
+      ...base.children.map((child) => ({ ...child, status: 'failed' as const, deliveryStatus: 'partial' as const })),
+      ...base.children.map((child) => ({ ...child, status: 'timeout' as const, deliveryStatus: 'timeout' as const })),
+    ],
+    counts: { ...base.counts, total: 4, failed: 2, timeout: 2, conflictOrPartial: 2, done: 0, verified: 0, unverified: 0 },
+  })
+  expect(display.label).toContain('0/4 完成，2 部分交付，2 超时')
+  expect(display.label).not.toContain('失败')
+  expect(display.tone).toBe('warning')
+})

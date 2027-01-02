@@ -1,8 +1,8 @@
 import { hangLogEnabled, tracePhase } from '../services/hang-log'
+import { AgentIdleController } from '../services/agent-idle-controller'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { app, MessageChannelMain, utilityProcess } from 'electron'
-import type { MessagePortMain, UtilityProcess } from 'electron'
+import type { RuntimePort, RuntimeProcessHandle, RuntimeTransport } from '../../runtime/transport'
 import {
   createRuntimeRequest,
   createRuntimeResponse,
@@ -28,12 +28,35 @@ interface PendingRequest {
 }
 
 const REQUEST_TIMEOUT_MS = 10_000
+/** 默认空闲退出时间：5 分钟无活动且无运行中任务时退出运行时进程。 */
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
+
+function idleTimeoutFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.NIOMA_AGENT_IDLE_TIMEOUT_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_IDLE_TIMEOUT_MS
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : DEFAULT_IDLE_TIMEOUT_MS
+}
+
+export interface AgentRuntimeClientOptions {
+  /** 空闲退出时间（毫秒）；0 表示禁用空闲退出。缺省读 NIOMA_AGENT_IDLE_TIMEOUT_MS 或 5 分钟。 */
+  idleTimeoutMs?: number
+  /** 进程/消息传输实现（Electron utilityProcess 或独立 Node fork）。 */
+  transport: RuntimeTransport
+  /** 运行时入口脚本，缺省为同目录 agent-runtime.js。 */
+  entry?: string
+  /** 启动参数（如 --nioma-inspect-prompts / --nioma-hang-log）。 */
+  args?: string[]
+}
 
 export class AgentRuntimeClient {
-  private child: UtilityProcess | null = null
-  /** 单飞启动：并发 startRun / start 不会 fork 出两个 utilityProcess。 */
+  private child: RuntimeProcessHandle | null = null
+  /** 单飞启动：并发 startRun / start 不会 fork 出两个运行时进程。 */
   private starting: Promise<void> | null = null
-  private port: MessagePortMain | null = null
+  private port: RuntimePort | null = null
+  private readonly transport: RuntimeTransport
+  private readonly entry: string
+  private readonly args: string[]
   private readonly pending = new Map<string, PendingRequest>()
   private readonly bootId = randomUUID()
   private eventHandler: ((event: RuntimeEvent) => void) | null = null
@@ -44,6 +67,28 @@ export class AgentRuntimeClient {
   /** Runs in flight, so a stop can target one conversation instead of "last". */
   private readonly runSessions = new Map<string, string>()
   private readonly sessionRuns = new Map<string, string>()
+  private readonly idle: AgentIdleController
+  private stopping = false
+
+  constructor(options: AgentRuntimeClientOptions) {
+    this.transport = options.transport
+    this.entry = options.entry ?? join(__dirname, 'agent-runtime.js')
+    this.args = options.args ?? []
+    this.idle = new AgentIdleController({
+      timeoutMs: options.idleTimeoutMs ?? idleTimeoutFromEnv(),
+      canStop: () =>
+        this.child !== null &&
+        !this.starting &&
+        !this.stopping &&
+        this.runSessions.size === 0 &&
+        this.sessionRuns.size === 0 &&
+        this.pending.size === 0,
+      stop: () => {
+        tracePhase('agent.idleStop', undefined, {})
+        void this.stop().catch(() => undefined)
+      },
+    })
+  }
 
   onEvent(handler: (event: RuntimeEvent) => void): void {
     this.eventHandler = handler
@@ -86,24 +131,23 @@ export class AgentRuntimeClient {
   }
 
   private async doStart(): Promise<void> {
-    const entry = join(__dirname, 'agent-runtime.js')
-    const args = process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : []
-    if (hangLogEnabled()) args.push('--nioma-hang-log')
-    const child = utilityProcess.fork(entry, args, { serviceName: 'Nioma Agent Runtime' })
-    const { port1, port2 } = new MessageChannelMain()
-
+    const child = this.transport.spawn({
+      entry: this.entry,
+      args: [...this.args],
+      serviceName: 'Nioma Agent Runtime',
+      bootId: this.bootId,
+    })
     this.child = child
-    this.port = port1
+    this.port = child.port
 
-    port1.on('message', (event) => this.handleMessage(event.data))
-    port1.start()
+    child.port.onMessage((message) => this.handleMessage(message))
+    child.port.start?.()
 
     // 只接受当前子进程的退出事件：stop() 后旧 child 的迟到 exit 不得清掉重启后的新进程。
-    child.on('exit', (code) => {
-      tracePhase('agent.exit', undefined, { code })
+    child.onExit((code) => {
+      tracePhase('agent.exit', undefined, { code: code ?? -1 })
       if (this.child === child) this.handleExit(code)
     })
-    child.postMessage({ type: 'bootstrap', bootId: this.bootId }, [port2])
 
     try {
       await this.request('handshake', {
@@ -118,6 +162,7 @@ export class AgentRuntimeClient {
       }
       throw error
     }
+    this.idle.noteActivity()
   }
 
   /** 当前 runtime 进程 PID，仅供主进程资源归类和隔离 E2E 钩子读取。 */
@@ -146,7 +191,18 @@ export class AgentRuntimeClient {
     const result = (await this.request('startRun', payload)) as { runId: string }
     this.runSessions.set(result.runId, input.sessionId)
     this.sessionRuns.set(input.sessionId, result.runId)
+    this.idle.noteActivity()
     return result
+  }
+
+  /** 会话删除：通知运行时释放该会话的持久 shell、进程登记表与后台作业（失败忽略）。 */
+  async releaseSession(sessionId: string): Promise<void> {
+    if (!this.child) return
+    try {
+      await this.request('releaseSession', { sessionId })
+    } catch {
+      // 运行时可能正在退出或重启；资源随进程退出自然释放。
+    }
   }
 
   /** Cancel one run by id (children are cancelled by their own owners). */
@@ -201,6 +257,7 @@ export class AgentRuntimeClient {
     // Only clear the session pointer when it still points at this run; a newer
     // run for the same session must keep its own mapping.
     if (this.sessionRuns.get(sessionId) === runId) this.sessionRuns.delete(sessionId)
+    this.idle.noteActivity()
   }
 
   async inspectPrompt(input: RuntimePayloadMap['inspectPrompt']): Promise<import('@nioma/protocol').PromptInspection> {
@@ -306,6 +363,8 @@ export class AgentRuntimeClient {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true
+    this.idle.cancel()
     try {
       await this.request('shutdown', {})
     } catch {
@@ -313,6 +372,7 @@ export class AgentRuntimeClient {
     }
     this.child?.kill()
     this.cleanup()
+    this.stopping = false
   }
 
   private request<M extends RuntimeMethod>(
@@ -355,6 +415,7 @@ export class AgentRuntimeClient {
 
     if (isRuntimeEvent(value)) {
       if (value.type === 'run.finished') this.forget(value.sessionId, value.runId)
+      this.idle.noteActivity()
       this.eventHandler?.(value)
     }
   }
@@ -392,7 +453,7 @@ export class AgentRuntimeClient {
     }
   }
 
-  private handleExit(code: number): void {
+  private handleExit(code: number | null): void {
     if (code !== 0) {
       console.error(`[AgentRuntime] exited with code ${code}`)
     }
@@ -407,7 +468,9 @@ export class AgentRuntimeClient {
   }
 
   private cleanup(): void {
+    this.idle.cancel()
     this.child = null
+    try { this.port?.close?.() } catch { /* ignore */ }
     this.port = null
     this.runSessions.clear()
     this.sessionRuns.clear()

@@ -8,7 +8,7 @@
  * - 窗口变化时由视口锚点消息（id + 相对偏移）校正 scrollTop，避免错位。
  */
 
-export const HISTORY_MAX_MOUNTED = 80
+export const HISTORY_MAX_MOUNTED = 40
 /** 触发滑窗的视口距窗口边缘的消息数。 */
 export const HISTORY_EDGE_MARGIN = 12
 /** 完全没有测量数据时的单条消息高度估值（px）。 */

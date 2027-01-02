@@ -444,7 +444,8 @@ describe('ChatView composer failure and run states', () => {
         ] })
         store.set(sessionChatsAtom, chats)
       })
-      expect(await screen.findByText('补充要求', { selector: '.message.user .message-text' })).toBeTruthy()
+      const bubble = await screen.findByText('补充要求', { selector: '.message.user .message-text' })
+      expect(bubble.closest('.steer-message')?.previousElementSibling?.classList.contains('message-body')).toBe(true)
     } finally {
       act(() => {
         store.set(turnQueuesAtom, () => ({}))

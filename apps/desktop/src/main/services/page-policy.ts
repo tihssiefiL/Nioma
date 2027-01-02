@@ -2,7 +2,7 @@
  * 页面能力的纯策略：URL 规范化、观察预算、无障碍树候选筛选、参数钳制。
  *
  * 这里不 import Electron，也不碰任何 `webContents` —— 全部可以在 vitest 里
- * 直接跑。真正发 CDP 命令的部分在 `page-session.ts`。
+ * 直接跑。真正发 CDP 命令的部分在 `ipc/electron-page-session.ts`。
  */
 
 import { describeError, PAGE_LIMITS, type PageObservationCounts, type PageViewport } from '@nioma/protocol'

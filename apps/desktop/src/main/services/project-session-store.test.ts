@@ -651,3 +651,76 @@ describe('ProjectSessionStore corruption recovery', () => {
     }
   })
 })
+
+describe('ProjectSessionStore 索引与列表缓存（O11）', () => {
+  it('getSession/getProject 使用索引并在更新、删除后同步失效', () => {
+    const store = createStore()
+    const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+    const project = store.createProject({ name: 'Demo', root })
+    const session = store.createSession({
+      projectId: project.id,
+      title: '任务一',
+      channelId: 'ch-1',
+      modelId: 'deepseek-chat',
+    })
+    expect(store.getSession(session.id)?.title).toBe('任务一')
+    expect(store.getProject(project.id)?.name).toBe('Demo')
+
+    const updated = store.updateSession(session.id, { title: '改名' })
+    expect(updated.title).toBe('改名')
+    expect(store.getSession(session.id)?.title).toBe('改名')
+
+    store.removeSessions([session.id])
+    expect(store.getSession(session.id)).toBeUndefined()
+    expect(store.listSessions(project.id)).toEqual([])
+
+    store.removeProject(project.id)
+    expect(store.getProject(project.id)).toBeUndefined()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('listAllSessions 复用排序结果且对返回数组副本做隔离', () => {
+    vi.useFakeTimers()
+    try {
+      const store = createStore()
+      const root = mkdtempSync(join(tmpdir(), 'nioma-proj-'))
+      const project = store.createProject({ name: 'Demo', root })
+      const ids: string[] = []
+      let now = 1000
+      for (const title of ['a', 'b', 'c']) {
+        now += 1000
+        vi.setSystemTime(now)
+        ids.push(
+          store.createSession({
+            projectId: project.id,
+            title,
+            channelId: 'ch-1',
+            modelId: 'deepseek-chat',
+          }).id,
+        )
+      }
+      const first = store.listAllSessions()
+      expect(first.map((item) => item.title)).toEqual(['c', 'b', 'a'])
+
+      // 调用方修改返回数组（排序/删除/追加）不得影响后续查询或内部数据。
+      first.reverse()
+      first.pop()
+      first.push({ ...first[0]!, id: 'injected' })
+      const second = store.listAllSessions()
+      expect(second.map((item) => item.title)).toEqual(['c', 'b', 'a'])
+
+      // 更新会话后缓存失效并重新排序。
+      vi.setSystemTime(now + 1000)
+      store.updateSession(ids[0]!, { title: 'a2' })
+      expect(store.listAllSessions().map((item) => item.title)).toEqual(['a2', 'c', 'b'])
+
+      // listSessions 同样返回副本，不污染索引。
+      const byProject = store.listSessions(project.id)
+      byProject.length = 0
+      expect(store.listSessions(project.id)).toHaveLength(3)
+      rmSync(root, { recursive: true, force: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

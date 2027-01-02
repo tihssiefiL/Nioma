@@ -358,8 +358,9 @@ describe('withTimeout', () => {
     expect(timeoutForTool('bash')).toBeGreaterThan(DEFAULT_TOOL_TIMEOUT_MS)
     // Must exceed the 600s answer window the broker enforces.
     expect(timeoutForTool('ask_user')).toBeGreaterThan(600_000)
-    // Must exceed the 600s whole-batch deadline in delegation-service.
-    expect(timeoutForTool('delegate_agents')).toBeGreaterThan(600_000)
+    for (const name of ['delegate_agent', 'delegate_agents']) {
+      expect(timeoutForTool(name)).toBeGreaterThan(61 * 60_000)
+    }
     expect(timeoutForTool('some_mcp_tool')).toBe(DEFAULT_TOOL_TIMEOUT_MS)
   })
 })

@@ -34,6 +34,7 @@ import { resolveWorkspacePath, listWorkspaceTree } from '../services/project-wor
 import { FileService } from '../services/file-service'
 import { GitService } from '../services/git-service'
 import { registerFileIpc } from '../ipc/files'
+import { createMemoryIpcRouter } from '../core/ipc-router'
 import { registerGitIpc } from '../ipc/git'
 import { registerPluginIpc } from '../ipc/plugin'
 
@@ -215,31 +216,61 @@ describe('round26 read-only workspace authorization consistency', () => {
     // 注册真实 IPC（mock electron 捕获 handler）。
     const files = new FileService()
     const git = new GitService()
-    registerFileIpc(store, files)
+    const fileRouter = createMemoryIpcRouter()
+    registerFileIpc(store, files, fileRouter, {
+      showOpenDialog: (options) => dialog.showOpenDialog(options),
+      showSaveDialog: (options) => dialog.showSaveDialog(options),
+    }, {
+      openPath: async () => '',
+      showItemInFolder: () => undefined,
+      openExternal: async () => undefined,
+      trashItem: async () => undefined,
+    })
+    const fileHandler = (channel: string) => (...args: unknown[]) =>
+      fileRouter.invoke(channel, ...args.slice(1))
+    const gitRouter = createMemoryIpcRouter()
     registerGitIpc(
       store,
       git,
       { reviewStaged: vi.fn(), planSplit: vi.fn(), suggest: vi.fn(), suggestMerge: vi.fn() } as never,
       { get: () => ({}) as never, set: (p: unknown) => p as never } as never,
-      vi.fn() as never,
       vi.fn(),
-      vi.fn() as never,
+      vi.fn(),
+      gitRouter,
+      {
+        showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+        showSaveDialog: async () => ({ canceled: true }),
+      },
     )
+    const gitHandler = (channel: string) => (...args: unknown[]) =>
+      gitRouter.invoke(channel, ...args.slice(1))
     const pluginManager = {
       exportArchive: () => ({ fileName: 'demo.nioma-plugin', data: pluginArchive() }),
       list: () => ({ plugins: [] }),
     }
-    registerPluginIpc(pluginManager as never, { listProjects: () => store.listProjects() })
+    const pluginRouter = createMemoryIpcRouter()
+    registerPluginIpc(
+      pluginManager as never,
+      pluginRouter,
+      {
+        showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+        showSaveDialog: async () => ({ canceled: true }),
+      },
+      '/tmp',
+      { listProjects: () => store.listProjects() },
+    )
+    const pluginHandler = (channel: string) => (...args: unknown[]) =>
+      pluginRouter.invoke(channel, ...args.slice(1))
 
-    const importPaths = handler(FILE_IPC.IMPORT_PATHS)
-    const importFile = handler(FILE_IPC.IMPORT)
-    const importDir = handler(FILE_IPC.IMPORT_DIR)
-    const fileCreate = handler(FILE_IPC.CREATE)
-    const gitStatus = handler(GIT_IPC.STATUS)
-    const gitStageAll = handler(GIT_IPC.STAGE_ALL)
-    const gitCommit = handler(GIT_IPC.COMMIT)
-    const gitCheckout = handler(GIT_IPC.CHECKOUT)
-    const pluginClone = handler(PLUGIN_IPC.CLONE)
+    const importPaths = fileHandler(FILE_IPC.IMPORT_PATHS)
+    const importFile = fileHandler(FILE_IPC.IMPORT)
+    const importDir = fileHandler(FILE_IPC.IMPORT_DIR)
+    const fileCreate = fileHandler(FILE_IPC.CREATE)
+    const gitStatus = gitHandler(GIT_IPC.STATUS)
+    const gitStageAll = gitHandler(GIT_IPC.STAGE_ALL)
+    const gitCommit = gitHandler(GIT_IPC.COMMIT)
+    const gitCheckout = gitHandler(GIT_IPC.CHECKOUT)
+    const pluginClone = pluginHandler(PLUGIN_IPC.CLONE)
 
     // ---- 只读：全部写入口被主进程拒绝，未产生任何磁盘变更 ----
     expect(() => importPaths(null, project.id, [importedSource])).toThrow(/WORKSPACE_READ_ONLY/)
@@ -255,7 +286,7 @@ describe('round26 read-only workspace authorization consistency', () => {
     expect(dialog.showOpenDialog).not.toHaveBeenCalled()
 
     // Git：只读查询可用（且 GIT_OPTIONAL_LOCKS=0 不刷新索引）；写操作被阻断。
-    const status = await gitStatus(null, project.id)
+    const status = (await gitStatus(null, project.id)) as { repo: { isRepo: boolean } }
     expect(status.repo.isRepo).toBe(true)
     expect(() => gitStageAll(null, project.id)).toThrow(/WORKSPACE_READ_ONLY/)
     expect(() =>
@@ -285,20 +316,20 @@ describe('round26 read-only workspace authorization consistency', () => {
     files.create(resolveWorkspacePath(writable, '.', 'write').root, 'created.txt')
     expect(existsSync(join(projectDir, 'created.txt'))).toBe(true)
 
-    const imported = await importPaths(null, project.id, [importedSource])
+    const imported = (await importPaths(null, project.id, [importedSource])) as string[]
     expect(imported.length).toBeGreaterThan(0)
     expect(existsSync(join(projectDir, 'import-me.txt'))).toBe(true)
 
     dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [folderSource] })
-    const importedDir = await importDir(null, project.id)
+    const importedDir = (await importDir(null, project.id)) as string[]
     expect(importedDir.length).toBeGreaterThan(0)
     expect(existsSync(join(projectDir, 'folder-src', 'inside.txt'))).toBe(true)
 
     await gitStageAll(null, project.id)
-    const commit = await gitCommit(null, project.id, {
+    const commit = (await gitCommit(null, project.id, {
       message: 'round26 read-only recovery',
       paths: [],
-    })
+    })) as { ok: boolean }
     expect(commit.ok).toBe(true)
     const logOut = execFileSync('git', ['log', '--oneline', '-1'], { cwd: projectDir, encoding: 'utf8' })
     expect(logOut).toContain('round26 read-only recovery')
@@ -306,7 +337,7 @@ describe('round26 read-only workspace authorization consistency', () => {
       ok: true,
     })
 
-    const cloned = pluginClone(null, { id: 'com.nioma.demo', projectId: project.id })
+    const cloned = pluginClone(null, { id: 'com.nioma.demo', projectId: project.id }) as { id: string; relativePath: string }
     expect(cloned.id).toBe('local.demo')
     expect(existsSync(join(projectDir, cloned.relativePath, 'plugin.json'))).toBe(true)
     expect(readFileSync(join(projectDir, cloned.relativePath, 'plugin.json'), 'utf8')).toContain(

@@ -346,6 +346,21 @@ export class SessionTaskStore {
     return bound ? items : []
   }
 
+  /** 最终答复本身就是汇报，发送后模型已没有机会再调用 task_set_status。 */
+  completeFinalReply(event: Extract<import('@nioma/protocol').RuntimeEvent, { type: 'run.finished' }>, items: SessionTaskItem[]): boolean {
+    if (event.status !== 'done' || event.error || !event.text?.trim() || !event.runId) return false
+    const last = items.at(-1)
+    if (!last || last.lastAccessedRunId !== event.runId || last.status !== 'in_progress' || last.editedBy === 'user') return false
+    if (!items.slice(0, -1).every((item) => item.status === 'completed')) return false
+    // 仅匹配纯对话动作，不能把写报告文件、运行验证等复合步骤自动勾掉。
+    if (!/^(?:向用户|给用户)?(?:输出|给出|提供|进行|发送)?(?:最终|简洁|简短|简要|简明|精简|的)*(?:汇报|总结|答复|回复|回答|反馈|小结)[。！!]?$/.test(last.text.trim())) return false
+    items[items.length - 1] = this.setStatus(event.sessionId, last.id, 'completed', {
+      runId: event.runId,
+      turnId: event.runId,
+    })
+    return true
+  }
+
   progress(sessionId: string): SessionTaskProgress {
     const items = this.list(sessionId)
     const completed = items.filter((item) => item.status === 'completed').length

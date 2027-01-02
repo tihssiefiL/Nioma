@@ -1,9 +1,10 @@
 import { ResourceMonitor } from './ResourceMonitor'
 import { InputPerformance } from './InputPerformance'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { DiagnosticsReport } from '@nioma/protocol'
 import { notify } from '../ui'
 import { formatIpcError } from '../lib/ipc-error'
+import { compareDiagnosticsReports } from '../lib/diagnostics-compare'
 
 /**
  * 诊断面板。
@@ -12,10 +13,36 @@ import { formatIpcError } from '../lib/ipc-error'
  * 必须是同一段文字。摘要本身不含提示词、文件内容与密钥，所以不需要“隐藏敏感
  * 信息”这一步开关。
  */
+function formatSignedBytes(bytes: number): string {
+  const sign = bytes > 0 ? '+' : bytes < 0 ? '-' : ''
+  return `${sign}${formatDiagnosticBytes(Math.abs(bytes))}`
+}
+
+function formatCompactMetric(label: string, value: number): string {
+  if (label.includes('字节') || label.includes('体量') || label.includes('RSS')) return formatDiagnosticBytes(value)
+  return String(Math.round(value))
+}
+
+function formatDeltaMetric(label: string, value: number): string {
+  const sign = value > 0 ? '+' : value < 0 ? '-' : ''
+  return label.includes('字节') || label.includes('体量') || label.includes('RSS')
+    ? `${sign}${formatDiagnosticBytes(Math.abs(value))}`
+    : `${sign}${Math.round(value)}`
+}
+
+function formatDiagnosticBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${Math.round(bytes)} B`
+}
+
 export function DiagnosticsPanel(): React.JSX.Element {
   const [report, setReport] = useState<DiagnosticsReport | null>(null)
+  const [baseline, setBaseline] = useState<{ report: DiagnosticsReport; name: string } | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const baselineInputRef = useRef<HTMLInputElement | null>(null)
 
   async function refresh(): Promise<void> {
     try {
@@ -58,6 +85,42 @@ export function DiagnosticsPanel(): React.JSX.Element {
     }
   }
 
+  async function exportSnapshot(): Promise<void> {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await window.nioma.diagnostics.exportSnapshot()
+      if (result.saved && result.path) {
+        notify.success({ title: '已导出诊断快照 JSON', description: result.path })
+      }
+    } catch (cause) {
+      notify.error({ title: '导出失败', description: formatIpcError(cause) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function importBaseline(file: File | undefined): Promise<void> {
+    if (!file) return
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        !('counts' in parsed) ||
+        typeof (parsed as { counts?: unknown }).counts !== 'object'
+      ) {
+        throw new Error('不是有效的诊断快照 JSON')
+      }
+      setBaseline({ report: parsed as DiagnosticsReport, name: file.name })
+      notify.success({ title: '已导入对比基线', description: file.name })
+    } catch (cause) {
+      notify.error({ title: '导入基线失败', description: formatIpcError(cause) })
+    }
+  }
+
+  const comparison = baseline && report ? compareDiagnosticsReports(baseline.report, report) : null
+
   return (
     <section className="settings-block">
       <header className="settings-block-header">
@@ -78,6 +141,27 @@ export function DiagnosticsPanel(): React.JSX.Element {
           <button type="button" className="primary" onClick={() => void exportFile()} disabled={busy}>
             导出
           </button>
+          <button type="button" className="ghost" onClick={() => void exportSnapshot()} disabled={busy}>
+            导出快照 JSON
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => baselineInputRef.current?.click()}
+            disabled={busy}
+          >
+            {baseline ? '更换对比基线' : '导入对比基线'}
+          </button>
+          <input
+            ref={baselineInputRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: 'none' }}
+            onChange={(event) => {
+              void importBaseline(event.target.files?.[0])
+              event.target.value = ''
+            }}
+          />
         </div>
       </header>
 
@@ -136,6 +220,106 @@ export function DiagnosticsPanel(): React.JSX.Element {
           </dl>
 
           <InputPerformance environment={report.environment} />
+
+          {report.startup && report.startup.points.length > 0 ? (
+            <>
+              <h3>启动阶段</h3>
+              <table className="diagnostics-startup">
+                <thead>
+                  <tr>
+                    <th>阶段</th>
+                    <th>耗时</th>
+                    <th>RSS</th>
+                    <th>Heap</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {report.startup.points.map((point, index) => (
+                    <tr key={`${point.phase}-${index}`}>
+                      <td>{point.phase}</td>
+                      <td>{Math.round(point.ms)} ms</td>
+                      <td>{formatDiagnosticBytes(point.rss)}</td>
+                      <td>{formatDiagnosticBytes(point.heapUsed)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : null}
+
+          {report.rendererStats ? (
+            <>
+              <h3>渲染层缓存</h3>
+              <p className="muted">
+                会话缓存 {report.rendererStats.chatCacheSize} 个 /{' '}
+                {formatDiagnosticBytes(report.rendererStats.chatCacheWeight)} · 高亮{' '}
+                {report.rendererStats.highlightEntries} 条 · 高度缓存{' '}
+                {report.rendererStats.heightCacheSessions} 会话 / {report.rendererStats.heightCacheEntries} 条 ·
+                DOM 节点 {report.rendererStats.domNodes} · 可见消息 {report.rendererStats.visibleMessages}
+              </p>
+            </>
+          ) : null}
+
+          {baseline ? (
+            <p className="muted">
+              对比基线：{baseline.name}
+              <button type="button" className="ghost" onClick={() => setBaseline(null)}>
+                清除
+              </button>
+            </p>
+          ) : null}
+
+          {comparison ? (
+            <>
+              <h3>与基线对比</h3>
+              {comparison.metrics.length > 0 ? (
+                <table className="diagnostics-compare">
+                  <thead>
+                    <tr>
+                      <th>指标</th>
+                      <th>基线</th>
+                      <th>当前</th>
+                      <th>变化</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {comparison.metrics.map((row) => (
+                      <tr key={row.label}>
+                        <td>{row.label}</td>
+                        <td>{row.baseline !== undefined ? formatCompactMetric(row.label, row.baseline) : '—'}</td>
+                        <td>{row.current !== undefined ? formatCompactMetric(row.label, row.current) : '—'}</td>
+                        <td>{row.delta !== undefined ? formatDeltaMetric(row.label, row.delta) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : null}
+              {comparison.startup.length > 0 ? (
+                <table className="diagnostics-compare">
+                  <thead>
+                    <tr>
+                      <th>启动阶段</th>
+                      <th>基线耗时</th>
+                      <th>当前耗时</th>
+                      <th>耗时变化</th>
+                      <th>RSS 变化</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {comparison.startup.map((row) => (
+                      <tr key={row.phase}>
+                        <td>{row.phase}</td>
+                        <td>{row.baselineMs !== undefined ? `${Math.round(row.baselineMs)} ms` : '—'}</td>
+                        <td>{row.currentMs !== undefined ? `${Math.round(row.currentMs)} ms` : '—'}</td>
+                        <td>{row.deltaMs !== undefined ? `${Math.round(row.deltaMs)} ms` : '—'}</td>
+                        <td>{row.deltaRss !== undefined ? formatSignedBytes(row.deltaRss) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : null}
+            </>
+          ) : null}
 
           <h3>错误码</h3>
           {report.errorCodes.length === 0 ? (

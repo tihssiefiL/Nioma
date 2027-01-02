@@ -8,24 +8,17 @@ import { SessionLog } from '../services/session-log'
 import { searchSessions, type SessionSearchIndex } from '../services/session-search'
 import type { SessionSearchOptions } from '../services/session-search-core'
 import type { ForkRuntime } from '../services/session-fork'
+import { createMemoryIpcRouter, type MemoryIpcRouter } from '../core/ipc-router'
 import { registerSessionIpc } from './session'
 
-const { handle } = vi.hoisted(() => ({ handle: vi.fn() }))
-vi.mock('electron', () => ({
-  ipcMain: { handle },
-  BrowserWindow: { getAllWindows: () => [] },
-  app: {},
-  dialog: {},
-  shell: {},
-}))
-
 let tempDir: string | null = null
+let activeRouter: MemoryIpcRouter | null = null
 
 afterEach(() => {
   vi.unstubAllEnvs()
   if (tempDir) rmSync(tempDir, { recursive: true, force: true })
   tempDir = null
-  handle.mockClear()
+  activeRouter = null
 })
 
 interface Fixture {
@@ -52,11 +45,15 @@ function register(options: { runtime?: ForkRuntime; searchIndex?: SessionSearchI
   log.appendTurnStart(session.id, 't1', '搜索关键词在这里')
   log.appendTurnEnd(session.id, { id: 't1', text: '回答', status: 'done', changes: [] })
 
-  handle.mockClear()
+  activeRouter = createMemoryIpcRouter()
   registerSessionIpc(
     log,
     store,
     { list: () => [] } as never,
+    activeRouter,
+    { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showSaveDialog: async () => ({ canceled: true }) },
+    { openPath: async () => '' },
+    '/documents',
     undefined, // todos
     undefined, // interactions
     undefined, // attachments
@@ -76,9 +73,8 @@ function register(options: { runtime?: ForkRuntime; searchIndex?: SessionSearchI
 }
 
 function handler<T extends (...args: never[]) => unknown>(channel: string): T {
-  const call = handle.mock.calls.find(([name]) => name === channel)
-  if (!call) throw new Error(`no handler registered for ${channel}`)
-  return call[1] as T
+  if (!activeRouter) throw new Error('router not initialized')
+  return ((...args: unknown[]) => activeRouter!.invoke(channel, ...args.slice(1))) as unknown as T
 }
 
 describe('SESSION_IPC.SEARCH', () => {

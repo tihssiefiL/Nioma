@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -56,6 +56,26 @@ describe('FileService', () => {
     const preview = new FileService().read(root, 'image.bin')
     expect(preview.binary).toBe(true)
     expect(preview.content).toBe('')
+  })
+
+  it('reads only the preview prefix of huge files and trims split UTF-8 sequences', () => {
+    const root = createProject()
+    const files = new FileService()
+
+    // 第 1,000,000 字节落在「中」的三字节序列中间：截断后不能留下 U+FFFD。
+    writeFileSync(join(root, 'huge.txt'), 'a'.repeat(999_998) + '中'.repeat(10))
+    const preview = files.read(root, 'huge.txt')
+    expect(preview.truncated).toBe(true)
+    expect(preview.binary).toBe(false)
+    expect(preview.content).toBe('a'.repeat(999_998))
+    expect(preview.content.includes('\uFFFD')).toBe(false)
+
+    writeFileSync(
+      join(root, 'huge.bin'),
+      Buffer.concat([Buffer.from([0, 1, 2]), Buffer.alloc(4 * 1024 * 1024, 7)]),
+    )
+    const binary = files.read(root, 'huge.bin')
+    expect(binary).toMatchObject({ truncated: true, binary: true, content: '' })
   })
 
   it('rejects paths outside the project root', () => {
@@ -277,4 +297,37 @@ describe('FileService.move', () => {
     expect(() => files.move(root, 'src', 'src2')).toThrow('不能对目录操作')
     expect(existsSync(join(root, 'README.md'))).toBe(true)
   })
+  it('writes existing text files atomically and returns the updated preview', () => {
+    const root = createProject()
+    const files = new FileService()
+    const preview = files.write(root, 'README.md', '# updated\n')
+    expect(preview).toMatchObject({ path: 'README.md', content: '# updated\n', truncated: false, binary: false })
+    expect(readFileSync(join(root, 'README.md'), 'utf8')).toBe('# updated\n')
+    expect(readdirSync(root).filter((name) => name.includes('.nioma-write-'))).toEqual([])
+  })
+
+  it('rejects writing missing files, directories, oversized content and paths outside the root', () => {
+    const root = createProject()
+    const files = new FileService()
+    expect(() => files.write(root, 'missing.md', 'x')).toThrow('文件不存在')
+    expect(() => files.write(root, 'src', 'x')).toThrow('只能写入文件')
+    expect(() => files.write(root, 'README.md', 'x'.repeat(2 * 1024 * 1024 + 1))).toThrow('文件内容过大')
+    expect(() => files.write(root, '../outside.md', 'x')).toThrow()
+    expect(readFileSync(join(root, 'README.md'), 'utf8')).toBe('# hello\n')
+  })
+
+  it('supports optimistic concurrency with sha256 on write', () => {
+    const root = createProject()
+    const files = new FileService()
+    const before = files.stat(root, 'README.md')
+    expect(before.sha256).toMatch(/^[0-9a-f]{64}$/)
+    const updated = files.write(root, 'README.md', '# v2\n', { expectedSha256: before.sha256 })
+    expect(updated.content).toBe('# v2\n')
+    expect(() => files.write(root, 'README.md', '# stale\n', { expectedSha256: before.sha256 }))
+      .toThrow('FILE_WRITE_CONFLICT')
+    expect(readFileSync(join(root, 'README.md'), 'utf8')).toBe('# v2\n')
+    expect(() => files.write(root, 'README.md', '# bad\n', { expectedSha256: 'not-a-hash' }))
+      .toThrow('expectedSha256')
+  })
+
 })

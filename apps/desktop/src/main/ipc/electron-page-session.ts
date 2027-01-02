@@ -56,9 +56,9 @@ import {
   resolveObserveMaxElements,
   resolveViewport,
   resolveWaitTimeout,
-} from './page-policy'
-import { buildPageFileUrl, registerPageDirectory, resolveLocalPageFile } from './page-local'
-import { installPageProtocol } from './page-protocol'
+} from '../services/page-policy'
+import { buildPageFileUrl, registerPageDirectory, resolveLocalPageFile } from '../services/page-local'
+import { installPageProtocol } from './electron-page-protocol'
 import {
   CLEAR_ANNOTATION_SCRIPT,
   PICKER_CANCEL_SCRIPT,
@@ -66,7 +66,7 @@ import {
   buildAnnotationsScript,
   normalizePickedElement,
   pickTimeoutError,
-} from './page-picker'
+} from '../services/page-picker'
 
 const CDP_TIMEOUT_MS = 8_000
 const OBSERVE_TIMEOUT_MS = 5_000

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentGrant, AgentToolPolicy } from '@nioma/protocol'
 import type { AttachmentService } from './attachment-service'
 import type { ChannelService } from './channel-service'
@@ -17,6 +17,7 @@ import type { SkillStore } from './skill-store'
 let tempRoot: string | null = null
 
 afterEach(() => {
+  vi.useRealTimers()
   if (tempRoot) rmSync(tempRoot, { recursive: true, force: true })
   tempRoot = null
 })
@@ -726,5 +727,56 @@ describe('DelegationService memory scope', () => {
       text: '完成',
     })
     await pending
+  })
+})
+
+describe('子任务授权和运行预算', () => {
+  it.each(['readonly', 'project-write'] as const)('按 %s 档位继承有效引用，排除待授权引用', async (writeScope) => {
+    const h = harness()
+    const links = ['src', 'docs', 'pending'].map((name) => {
+      const path = join(tempRoot!, name)
+      mkdirSync(path)
+      return {
+        id: name, path, name, kind: 'dir' as const, addedAt: 1, authorizedAt: 1,
+        mode: name === 'docs' ? 'read' as const : 'write' as const,
+        authorizationPending: name === 'pending',
+      }
+    })
+    h.store.setLinkedRoots(h.projectId, links)
+    const pending = h.service.delegateWith({
+      sessionId: h.parentId, runId: 'parent', items: [{ task: '分析' }], policy: { writeScope },
+    })
+    await settle()
+    const child = h.runtime.starts[0]!
+    const grants = child.grants!.filter((g) => g.source === 'project')
+    expect(grants.map((g) => [g.root.split('/').pop(), g.mode])).toEqual([
+      ['project', writeScope === 'readonly' ? 'read' : 'write'],
+      ['src', writeScope === 'readonly' ? 'read' : 'write'],
+      ['docs', 'read'],
+    ])
+    h.service.handleRunFinished({ sessionId: child.sessionId, runId: 'run-' + child.sessionId, status: 'done', text: 'ok' })
+    await pending
+  })
+
+  it('独立刷新活跃子任务，空闲任务先超时，持续活跃也不能越过整批上限', async () => {
+    const h = harness()
+    vi.useFakeTimers()
+    const pending = h.service.delegate({
+      sessionId: h.parentId, runId: 'parent', items: [{ task: '分析 A' }, { task: '分析 B' }],
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const [active, idle] = h.runtime.starts.map((s) => 'run-' + s.sessionId)
+    expect(active).toBeTruthy()
+    expect(idle).toBeTruthy()
+    for (let i = 1; i <= 11; i++) {
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      h.service.markChildProgress(active!)
+      if (i >= 2) expect(h.runtime.cancelled).toEqual([idle])
+    }
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    const results = await pending
+    expect(h.runtime.cancelled).toEqual([idle, active])
+    expect(results[0]?.diagnostic).toContain('3600 秒')
+    expect(results[1]?.diagnostic).toContain('无运行进展')
   })
 })

@@ -46,6 +46,174 @@ function collect(store: ProjectSessionStore, log: SessionLog) {
 }
 
 describe('diagnostics', () => {
+  it('诊断摘要包含 Agent 自报内存与搜索索引数字（无内容）', () => {
+    const h = harness()
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 2,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      resources: {
+        backgroundJobsRunning: 1,
+        backgroundJobsTotal: 2,
+        shells: 1,
+        agentMemory: {
+          rss: 2 * 1024 * 1024,
+          heapTotal: 1024 * 1024,
+          heapUsed: 512 * 1024,
+          external: 256 * 1024,
+          arrayBuffers: 128 * 1024,
+        },
+      },
+      searchIndex: {
+        state: 'ready',
+        indexedSessions: 3,
+        staleSessions: 1,
+        pendingJobs: 2,
+        active: true,
+        dbBytes: 4096,
+        workerMemory: {
+          heapUsed: 1024 * 1024,
+          heapTotal: 2 * 1024 * 1024,
+          external: 10,
+          arrayBuffers: 0,
+          rss: 3 * 1024 * 1024,
+          sqlitePages: 12,
+          sqlitePageSize: 4096,
+        },
+      },
+      now: () => 600_000,
+    })
+    expect(report.searchIndex).toMatchObject({ state: 'ready', indexedSessions: 3, dbBytes: 4096 })
+    expect(report.resources?.agentMemory?.rss).toBe(2 * 1024 * 1024)
+    const text = formatDiagnostics(report)
+    expect(text).toContain('Agent 自报内存')
+    expect(text).toContain('搜索索引：ready')
+    expect(text).toContain('待处理 2')
+    expect(text).toContain('worker 堆 1.0 MiB')
+    expect(text).toContain('SQLite 12 页 × 4.0 KiB')
+  })
+
+  it('诊断摘要包含执行记录纯数字统计', () => {
+    const h = harness()
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 0,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      executionRecords: {
+        indexedRecords: 4,
+        cachedManifests: 1,
+        blobs: 2,
+        blobBytes: 2048,
+        reconciled: false,
+      },
+      now: () => 600_000,
+    })
+    expect(report.executionRecords).toMatchObject({ indexedRecords: 4, reconciled: false })
+    const text = formatDiagnostics(report)
+    expect(text).toContain('执行记录：索引 4 条')
+    expect(text).toContain('待首次查询触发')
+  })
+
+  it('诊断摘要包含启动阶段时间线（固定阶段名+数字）', () => {
+    const h = harness()
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 0,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      startup: {
+        points: [
+          { phase: 'ready', ms: 0, rss: 100, heapUsed: 50, external: 10, arrayBuffers: 2 },
+          { phase: 'window', ms: 1200.4, rss: 120 * 1024 * 1024, heapUsed: 1024 * 1024, external: 0, arrayBuffers: 0 },
+        ],
+      },
+      now: () => 600_000,
+    })
+    expect(report.startup?.points).toHaveLength(2)
+    const text = formatDiagnostics(report)
+    expect(text).toContain('## 启动阶段')
+    expect(text).toContain('- window: 1200 ms')
+    expect(text).toContain('RSS 120.0 MiB')
+  })
+
+  it('诊断摘要包含渲染层缓存/DOM 纯数字统计', () => {
+    const h = harness()
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 0,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      rendererStats: {
+        chatCacheSize: 2,
+        chatCacheWeight: 2048,
+        highlightEntries: 3,
+        heightCacheEntries: 50,
+        heightCacheSessions: 1,
+        domNodes: 3000,
+        visibleMessages: 12,
+        updatedAt: 1,
+      },
+      now: () => 600_000,
+    })
+    expect(report.rendererStats?.domNodes).toBe(3000)
+    const text = formatDiagnostics(report)
+    expect(text).toContain('渲染层缓存：会话缓存 2 个')
+    expect(text).toContain('DOM 节点 3000')
+  })
+
+  it('诊断摘要包含 IPC 载荷计数且只导出通道名与数字', () => {
+    const h = harness()
+    const report = collectDiagnostics({
+      appVersion: '0.1.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      electron: '45.0.0',
+      node: '24.23.0',
+      startedAt: 0,
+      runtime: 'idle',
+      channels: 2,
+      schedules: { total: 0, enabled: 0 },
+      sections: { store: h.store, log: h.log },
+      ipc: {
+        channels: [
+          { channel: 'session:history', count: 2, totalBytes: 2048, maxBytes: 1500, lastAt: 1 },
+        ],
+      },
+      now: () => 600_000,
+    })
+    expect(report.ipc?.channels[0]?.channel).toBe('session:history')
+    const text = formatDiagnostics(report)
+    expect(text).toContain('IPC 载荷')
+    expect(text).toContain('session:history')
+    expect(text).toContain('2048 B')
+  })
+
   it('extracts stable codes and ignores prose', () => {
     expect(extractErrorCode('TOOL_TIMEOUT: 工具调用超时，已中止（15s）')).toBe('TOOL_TIMEOUT')
     expect(extractErrorCode('模型回复了普通文字，没有错误码')).toBeUndefined()

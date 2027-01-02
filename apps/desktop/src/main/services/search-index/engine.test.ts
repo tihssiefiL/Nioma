@@ -1004,6 +1004,50 @@ describe('SearchIndexEngine · 失效与一致性', () => {
     engine.close()
   })
 
+  it('respects configurable batch limits and isolates an oversized session in its own batch', () => {
+    const h = createHarness()
+    const ids: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const id = h.store.createSession({
+        projectId: h.project.id,
+        title: `批次-${i}`,
+        channelId: 'ch-1',
+        modelId: 'm-1',
+      }).id
+      ids.push(id)
+      h.log.appendTurnStart(id, `t-${i}`, `批次关键词 第${i}条`)
+      h.log.appendTurnEnd(id, { id: `t-${i}`, text: `回复 ${i}`, status: 'done', changes: [] })
+    }
+    const huge = h.store.createSession({
+      projectId: h.project.id,
+      title: '超大单会话',
+      channelId: 'ch-1',
+      modelId: 'm-1',
+    }).id
+    h.log.appendTurnStart(huge, 'huge-t1', `HUGE_MARKER ${'大文本内容'.repeat(20_000)}`)
+    h.log.appendTurnEnd(huge, { id: 'huge-t1', text: '完成', status: 'done', changes: [] })
+
+    const built: string[] = []
+    const engine = makeEngine(h, {
+      batchLimits: { maxSessions: 2, maxTextBytes: 1024, maxDurationMs: 60_000 },
+      hooks: { afterSessionRead: (id) => built.push(id) },
+    })
+    engine.syncSessions([huge, ...ids])
+    // 第一轮：超大单会话远超字节预算，独占一批。
+    expect(engine.processPendingBatch()).toBe(true)
+    expect(built).toEqual([huge])
+    // 后续每批最多 2 个会话（maxSessions）。
+    expect(engine.processPendingBatch()).toBe(true)
+    expect(built).toHaveLength(3)
+    expect(engine.processPendingBatch()).toBe(true)
+    expect(built).toHaveLength(5)
+    expect(engine.processPendingBatch()).toBe(false)
+    expect(built).toHaveLength(6)
+    expect(engine.stats()).toMatchObject({ indexedSessions: 6, pendingJobs: 0, staleSessions: 0 })
+    expect(engineQuery(engine, h, 'HUGE_MARKER')).toEqual(scan(h, 'HUGE_MARKER'))
+    engine.close()
+  })
+
   it('skips full quick_check on clean-shutdown reopen and runs it after an unclean close', () => {
     const h = createHarness()
     buildRichFixture(h)
@@ -1040,4 +1084,16 @@ describe('SearchIndexEngine · 失效与一致性', () => {
     expect(unclean.counts.quickChecks).toBe(1)
     afterCrash.close()
   })
+})
+
+it('diagnostics() 返回 SQLite 页级纯数字统计', () => {
+  const h = createHarness()
+  buildRichFixture(h)
+  const engine = makeEngine(h)
+  indexAll(engine, h)
+  const diag = engine.diagnostics()
+  expect(diag.sqlitePages).toBeGreaterThan(0)
+  expect(diag.sqlitePageSize).toBeGreaterThan(0)
+  expect(diag.sqliteCachePages).toBeGreaterThan(0)
+  engine.close()
 })

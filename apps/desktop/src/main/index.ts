@@ -1,11 +1,12 @@
 import { backgroundTest } from './bootstrap'
-import { startHangLog, tracePhase } from './services/hang-log'
+import { hangLogEnabled, startHangLog, tracePhase } from './services/hang-log'
 import { PiManager } from './services/pi-manager'
+import { augmentShellPath } from './services/shell-path'
 import { registerPiSdk } from './ipc/pi-sdk'
 import { startExperimentalRustCore } from './rust-core/experiment'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, screen, shell, webContents } from 'electron'
 import { AGENT_IPC, AGENT_PUSH, IPC, deriveTurnError, describeError, pickChannelModel, providerRequiresKey, resolveTaskResult, summarizeTaskPlan, toRemoteRunError, toRemoteTaskResult } from '@nioma/protocol'
 import {
   ANALYSIS_PUSH,
@@ -57,6 +58,7 @@ import {
   registerBackupTaskTestIpc,
 } from './ipc/backup-task'
 import { registerExecutionRecordIpc } from './ipc/execution-records'
+import { createElectronBackupTaskSpawner } from './storage/backup-task-electron'
 import { ExecutionRecordService } from './services/execution-record-service'
 import { registerStoreRecoveryIpc } from './ipc/store-recovery'
 import { registerChannelIpc } from './ipc/channels'
@@ -82,7 +84,15 @@ import { TurnQueueService } from './services/turn-queue'
 import { sessionSendBlockReason } from './services/session-dispatch-guard'
 import { canAutoRecover } from './services/turn-recovery'
 import { searchSessionsWithIndex } from './services/session-search'
-import { SearchIndexService } from './services/search-index-service'
+import { SearchIndexService, searchIndexBatchLimitsFromEnv } from './services/search-index-service'
+import { StartupTaskQueue } from './services/startup-queue'
+import { createElectronIpcRouter } from './ipc/electron-router'
+import { createElectronClipboard, createElectronDialogs, createElectronOpener } from './ipc/electron-platform'
+import { createElectronAgentTransport } from './ipc/electron-agent-transport'
+import { createNodeAgentTransport } from './runtime/node-agent-transport'
+import { ipcMetrics } from './services/ipc-metrics'
+import { getRendererStats } from './services/renderer-stats'
+import { createImageOptimizer, type NativeImageAdapter } from './services/image-optimizer'
 import { registerSearchIndexIpc } from './ipc/search-index'
 import { buildRemoteSearchResult } from './services/remote/remote-search'
 import { hydrateLastRuns } from './services/remote/last-run'
@@ -100,6 +110,7 @@ import { WorkerMcpServer } from './services/worker/worker-mcp-server'
 import { WorkerEventStore } from './services/worker/worker-events'
 import { WorkerAuditLog } from './services/worker/worker-audit'
 import { createWorkerInteractionPolicy } from './services/worker/worker-policy'
+import { startStartupProfile } from './services/startup-profile'
 import { startResourceMonitor } from './services/resource-monitor'
 import { registerDiagnosticsIpc } from './ipc/diagnostics'
 import { registerUpdateIpc } from './ipc/update'
@@ -124,9 +135,9 @@ import { registerSkillIpc } from './ipc/skill'
 import { registerAnalysisIpc } from './ipc/analysis'
 import { registerMcpIpc } from './ipc/mcp'
 import { McpStore } from './services/mcp-store'
-import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/ui'
+import { applyNativeTheme, currentUiScale, registerUiIpc, resolveTheme, setUiScale, stepUiScale } from './ipc/electron-ui'
 import { registerClipboardIpc } from './ipc/clipboard'
-import { registerTerminalIpc } from './ipc/terminal'
+import { registerTerminalIpc } from './ipc/electron-terminal'
 import { registerServicesIpc } from './ipc/services'
 import { ServiceScanner, readSessionRegistries } from './services/service-registry'
 import { TerminalService } from './services/terminal-service'
@@ -159,9 +170,9 @@ import {
   electronSafeStorage,
   initializeElectronSafeStorage,
 } from './storage/electron-safe-storage'
-import { webSearch } from './services/web-search'
-import { PageSessionService } from './services/page-session'
-import { installPageProtocol, registerPageScheme } from './services/page-protocol'
+import { webSearch } from './ipc/electron-web-search'
+import { PageSessionService } from './ipc/electron-page-session'
+import { installPageProtocol, registerPageScheme } from './ipc/electron-page-protocol'
 import { resolveBuiltinPluginsDir, resolveBuiltinSkillsDir } from './services/builtin-skills-path'
 import { PluginManager } from './services/plugins/plugin-manager'
 import { registerPluginIpc } from './ipc/plugin'
@@ -201,13 +212,32 @@ import { RuntimeEventQueue } from './services/runtime-event-queue'
  * 必须在 whenReady 之前取得；第二实例在此直接退出，不初始化任何可写服务，
  * 不执行凭据迁移、密钥生成或数据库写入。
  */
-const gotSingleInstanceLock = requestSerializedSingleInstanceLock(
-  app,
-  app.getPath('userData'),
-)
+// 显式隔离测试逃生门：部分受限 CI/沙箱禁止 Chromium 创建单实例 socket 目录，
+// 仅在未打包且显式设置 NIOMA_E2E_SKIP_SINGLE_INSTANCE=1 时跳过锁，不影响正式安装。
+const skipSingleInstanceLock =
+  !app.isPackaged && process.env.NIOMA_E2E_SKIP_SINGLE_INSTANCE === '1'
+const gotSingleInstanceLock =
+  skipSingleInstanceLock || requestSerializedSingleInstanceLock(app, app.getPath('userData'))
 if (!gotSingleInstanceLock) app.quit()
 
-const runtime = new AgentRuntimeClient()
+/**
+ * H2：桌面 Agent 传输开关。默认 utilityProcess（Electron）；设置
+ * NIOMA_AGENT_TRANSPORT=node 时改用 child_process.fork 独立 Node 运行时
+ * （可用 NIOMA_AGENT_NODE_BINARY 指定 Node 二进制，缺省复用 Electron 二进制 + ELECTRON_RUN_AS_NODE）。
+ */
+const agentTransportMode = process.env.NIOMA_AGENT_TRANSPORT === 'node' ? 'node' : 'electron'
+const runtime = new AgentRuntimeClient({
+  transport: agentTransportMode === 'node'
+    ? createNodeAgentTransport(process.env, {
+        ...(process.env.NIOMA_AGENT_NODE_BINARY ? { execPath: process.env.NIOMA_AGENT_NODE_BINARY } : {}),
+      })
+    : createElectronAgentTransport(),
+  entry: join(__dirname, 'agent-runtime.js'),
+  args: [
+    ...(process.env.NIOMA_DEV === '1' && !app.isPackaged ? ['--nioma-inspect-prompts'] : []),
+    ...(hangLogEnabled() ? ['--nioma-hang-log'] : []),
+  ],
+})
 /** 终端宿主：按需启动，空闲 30 秒由 TerminalService 回收。 */
 const terminalRuntime = new TerminalRuntimeClient()
 /** 页面能力后端：顶层持有，退出钩子与宿主分发共用同一实例。 */
@@ -494,14 +524,27 @@ app.whenReady().then(async () => {
   // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
   // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
   if (!gotSingleInstanceLock) return
+  // D1：默认记录启动 0–60s 阶段时间线（固定阶段名 + 纯数字）；关闭设 NIOMA_STARTUP_PROFILE=off。
+  const profile = process.env.NIOMA_STARTUP_PROFILE !== 'off' ? startStartupProfile() : undefined
+  if (profile) Object.assign(globalThis, { __niomaStartupPoints: profile.points })
   // R1：Rust Core 原型仅在显式实验开关下启动（NIOMA_RUST_CORE=1）；默认桌面行为不变。
   // 启动失败只记录日志，不阻断桌面初始化，也不改变现有 IPC 路由与降级路径。
   void startExperimentalRustCore()
+  const coreRouter = createElectronIpcRouter()
+  const platformOpener = createElectronOpener()
+  const platformClipboard = createElectronClipboard()
+  const platformDialogs = createElectronDialogs()
+  // 从 Finder 启动时主进程 PATH 只有系统目录：先并入登录 Shell 的真实 PATH 与
+  // 用户级工具目录（~/.cargo/bin、/opt/homebrew/bin 等），否则环境检测与 Agent
+  // bash 工具会把已安装的 rust/cargo 判成缺失。探测失败静默降级，不阻塞启动。
+  await augmentShellPath()
   const piManager = new PiManager()
   await piManager.boot()
+  profile?.mark('pi.boot')
   // Electron 45 safeStorage：在主进程启动阶段异步初始化并缓存可用性/后端，
   // 后续同步探测只读取缓存，绝不再调用已弃用的同步 safeStorage API。
   await initializeElectronSafeStorage()
+  profile?.mark('safeStorage')
   // M9 第十八轮：有限加密存储实验接入，默认关闭。只有显式隔离测试环境才启用；
   // 普通用户/正式安装仍使用既有明文项目存储与会话日志，不迁移任何现有数据。
   // 先于界面偏好解析：隔离实验模式下 ui.json（含草稿）也走统一加密存储。
@@ -519,7 +562,12 @@ app.whenReady().then(async () => {
   } else if (process.env.NIOMA_ENCRYPTION_EXPERIMENT === '1') {
     console.warn(`[storage] 加密存储实验未启用：${encryptionExperiment.reason ?? 'unknown'}`)
   }
+  // O7：发送前对过大的静态图片做尺寸压缩（GIF/失败/反而更大时自动回退原图）。
+  const inlineImageOptimizer = createImageOptimizer(nativeImage as unknown as NativeImageAdapter, {
+    disabled: process.env.NIOMA_IMAGE_INLINE_OPTIMIZE === 'off',
+  })
   const useEncryptedStorage = encryptedStorageMode !== 'plaintext'
+  profile?.mark('storage')
   if (useEncryptedStorage) {
     configureAuditLogStorage(encryptionExperiment.auditLogStorage ?? null)
     configureTerminalLogStorage(encryptionExperiment.terminalLogStorage ?? null)
@@ -530,7 +578,13 @@ app.whenReady().then(async () => {
   }
   try {
     markResource = startResourceMonitor(join(__dirname, 'resource-worker.js'),
-      useEncryptedStorage ? undefined : join(configDir, 'logs'), () => runtime.getChildPid())
+      useEncryptedStorage ? undefined : join(configDir, 'logs'), () => runtime.getChildPid(), () => terminalRuntime.getChildPid(), {
+        version: app.getVersion(),
+        documentsDir: app.getPath('documents'),
+        getAppMetrics: () => app.getAppMetrics(),
+        showSaveDialog: (options) => dialog.showSaveDialog(options),
+        router: coreRouter,
+      })
   } catch { console.warn('[resources] monitor unavailable') }
   const uiPrefsStore = new UiPrefsStore(
     join(configDir, 'ui.json'),
@@ -590,6 +644,7 @@ app.whenReady().then(async () => {
   const secretStore = new CredentialStore({ protection: electronSafeStorage })
   // 异步解包/首次生成凭据密钥并预热缓存；后续同步读写复用已解开的密钥。
   await secretStore.initialize()
+  profile?.mark('credentials')
   const channelService = new ChannelService(secretStore)
   const projectStore =
     useEncryptedStorage && encryptionExperiment.projectStoreFactory
@@ -599,6 +654,7 @@ app.whenReady().then(async () => {
     useEncryptedStorage && encryptionExperiment.sessionLog
       ? encryptionExperiment.sessionLog
       : new SessionLog()
+  profile?.mark('projects')
   // 执行记录：正式用户可用的本地持久化时间线；开发态默认保留完整调试采集。
   const executionRecordService = new ExecutionRecordService({
     protection: electronSafeStorage,
@@ -611,13 +667,21 @@ app.whenReady().then(async () => {
   })
   runtime.setExecutionRecordPolicyProvider(() => executionRecordService.capturePolicy())
   runtime.onExecutionRecord((message) => executionRecordService.ingest(message.delta))
-  void executionRecordService.init().catch(() => undefined)
-  registerExecutionRecordIpc(executionRecordService, projectStore)
+  profile?.mark('records.begin')
+  void executionRecordService.init().then(
+    () => profile?.mark('records.end'),
+    () => profile?.mark('records.error'),
+  )
+  registerExecutionRecordIpc(executionRecordService, projectStore, coreRouter, platformDialogs, app.getPath('documents'))
   // P1 可重建搜索索引（派生缓存）：系统保护就绪后启动，任何失败静默回退
   // 既有扫描与账本聚合，不阻塞启动。主进程只发消息，不碰数据库驱动。
+  const deferSearchIndex = process.env.NIOMA_SEARCH_INDEX_DEFER !== 'off'
+  const searchIndexBatchLimits = searchIndexBatchLimitsFromEnv(process.env)
   const indexService = new SearchIndexService({
     protection: electronSafeStorage,
     sessionIds: () => projectStore.listAllSessions().map((session) => session.id),
+    startOnDemand: deferSearchIndex,
+    ...(searchIndexBatchLimits ? { batchLimits: searchIndexBatchLimits } : {}),
     ...(encryptedStorageMode === 'encrypted' && encryptionExperiment.rootDir
       ? {
           sessionSource: {
@@ -643,17 +707,20 @@ app.whenReady().then(async () => {
   }
   // 密钥/系统保护就绪才启动（并拉一次成员同步）：保护不可用期间搜索/用量走原路径。
   // 首次启动、重试解锁（secretStore.subscribe 状态变为 available）都走这里；重复调用幂等。
-  const syncIndex = (): void => {
+  const syncIndex = (allowStart = false): void => {
     // 启动门禁 blocked 时禁用派生索引；加密模式使用 worker 的加密会话来源
     // （只读打开加密日志，不读取明文目录，不落明文副本）。
     if (encryptedStorageMode === 'blocked') return
     if (!secretStore.getStatus().available) return
-    indexService.start()
+    // 先登记成员（不启动 worker）；默认延后索引启动，只在首次搜索/用量查询时按需拉起，
+    // 避免启动窗口内加载 SQLite 模块与全量重建。NIOMA_SEARCH_INDEX_DEFER=off 回退原行为。
     indexService.sync()
+    if (!deferSearchIndex || allowStart) indexService.start()
   }
   syncIndex()
+  profile?.mark('index.dispatch')
   secretStore.subscribe((status) => {
-    if (status.available) syncIndex()
+    if (status.available) syncIndex(true)
   })
   // 用量账本：run.finished 记账 + 老会话回填，供设置页统计查询。放在这里
   // 以便 git 辅助调用等更早创建的服务也能注入记账回调。
@@ -666,6 +733,7 @@ app.whenReady().then(async () => {
   // 异常退出后把已成功写入磁盘、但没赶在 turn/end 记下的改动补回轮次。
   const changeBackupStore = resolveChangeBackupStore({ env: process.env, configDir })
   recoverWriteJournals(join(getConfigDir(), 'backups'), sessionLog, changeBackupStore)
+  profile?.mark('journals')
   const scheduleStore =
     useEncryptedStorage && encryptionExperiment.scheduleStoreFactory
       ? encryptionExperiment.scheduleStoreFactory()
@@ -681,7 +749,7 @@ app.whenReady().then(async () => {
   const remoteInteractionStore = new RemoteInteractionStore()
   const remoteIdentityStore = new RemoteIdentityStore()
   // iroh 网络：端点身份（iroh-identity.json）与状态放在配置目录的 remote/ 下。
-  const mobileNetwork = new IrohNetwork(bindIrohEndpoint, join(getConfigDir(), 'remote'), broadcastRemoteChanged)
+  const mobileNetwork = new IrohNetwork(bindIrohEndpoint, join(getConfigDir(), 'remote'), () => broadcastRemoteChanged(coreRouter))
   let remoteService: RemoteService | undefined
   let turnQueue: TurnQueueService | undefined
   const fileService = new FileService()
@@ -736,8 +804,14 @@ app.whenReady().then(async () => {
           join(configDir, 'sessions'),
           new FileService(),
           encryptionExperiment.attachmentsPersistence,
+          inlineImageOptimizer,
         )
-      : new AttachmentService()
+      : new AttachmentService(
+          join(configDir, 'sessions'),
+          new FileService(),
+          undefined,
+          inlineImageOptimizer,
+        )
   // 任务库与提示词模板：任务落在 todoStore 的扩展字段上，模板与独立资源各落一份。
   const libraryService = new LibraryService({
     todos: todoStore,
@@ -908,7 +982,7 @@ app.whenReady().then(async () => {
       }
     },
   })
-  registerClipboardIpc()
+  registerClipboardIpc(coreRouter, platformClipboard)
 
   ipcMain.handle(IPC.PING, () => 'pong')
   ipcMain.handle(IPC.RUNTIME_STATE, () => runtime.getState())
@@ -964,8 +1038,8 @@ app.whenReady().then(async () => {
       ? { ok: true, message: '已发送测试通知' }
       : { ok: false, message: '系统拒绝了通知，请在系统设置里允许 Nioma 或 Electron' }
   })
-  registerCredentialIpc(secretStore)
-  registerChannelIpc(channelService)
+  registerCredentialIpc(secretStore, coreRouter)
+  registerChannelIpc(channelService, coreRouter)
   // 高并发事件队列：按会话合并增量 + 事件数/字节双上限 + 溢出落盘（不静默丢事件）。
   // 隔离加密实验：溢出 spool 使用既有信封加密，文件放在加密根目录；
   // 启动门禁 blocked 时不落盘（只走有界内存），绝不在加密模式下写明文 spool。
@@ -1288,7 +1362,7 @@ app.whenReady().then(async () => {
     git: gitService,
     serverStatus: () =>
       workerMcpServer?.status() ?? { running: false, address: `http://127.0.0.1:${workerConfigStore.getConfig().port}/mcp` },
-    onChanged: () => broadcastWorkerChanged(),
+    onChanged: () => broadcastWorkerChanged(coreRouter),
   })
   workerMcpServer = new WorkerMcpServer(workerService, app.getVersion(), (accessLog) => {
     pushToRenderers(WORKER_PUSH.ACCESS, {
@@ -1309,12 +1383,15 @@ app.whenReady().then(async () => {
   }
   // 移动远控：经 iroh 端点向已配对设备提供项目、对话与交互能力。
   // 最后轮次以会话日志恢复（重启后未读、lastRunStatus、失败聚合与通知仍有可靠依据）。
+  profile?.mark('hydrate.begin')
   const lastRemoteRuns = new Map<string, string>(
     [...hydrateLastRuns({
       sessionIds: projectStore.listAllSessions().map((session) => session.id),
       readTurns: (sessionId) => sessionLog.readTurns(sessionId),
+      readLastRun: (sessionId) => sessionLog.readLastRun(sessionId),
     })].map(([sessionId, info]) => [sessionId, info.id] as const),
   )
+  profile?.mark('hydrate.end', lastRemoteRuns.size)
   // 第十六轮：终态结算状态机。区分终态接收/处理中/完整结算/待补偿，按步骤幂等补做；
   // 关键步骤失败保留 pending-recovery 并自动/重复终态补偿，重复/冲突终态不重复投递。
   // 运行进度/无响应诊断：只被动消费既有事件，不额外模型调用/轮询/自动中止。
@@ -1491,6 +1568,8 @@ app.whenReady().then(async () => {
             memoryTurnScopes.clearSession(removedId)
             interactions.clearSession(removedId)
             void pageService.close(removedId).catch(() => undefined)
+            // 会话删除：释放运行时内的持久 shell、进程登记表与后台作业。
+            void runtime.releaseSession(removedId).catch(() => undefined)
             try {
               attachmentService.removeSessionAttachments(removedId)
               referenceService.removeSession(removedId)
@@ -1774,7 +1853,7 @@ app.whenReady().then(async () => {
         expiresAt: view.expiresAt,
         title: '请求访问本机目录',
       })),
-    onChanged: () => broadcastRemoteChanged(),
+    onChanged: () => broadcastRemoteChanged(coreRouter),
     onPairRequest: () => {
       if (Notification.isSupported()) {
         new Notification({ title: 'Nioma · 手机申请配对', body: '请在设置 → 远程连接中核对手机设备码并确认授权。' }).show()
@@ -1970,12 +2049,27 @@ app.whenReady().then(async () => {
     if (event.type === 'run.started' || event.type === 'run.finished') markResource?.(event.type)
     runProgress.markRuntimeAlive()
     runProgress.observe(event)
+    if (
+      (event.type === 'run.delta' && event.delta.text.length > 0) ||
+      event.type === 'run.tool' || event.type === 'run.change' ||
+      event.type === 'context.compacted' || event.type === 'interaction.resolved'
+    ) {
+      delegation.markChildProgress(event.runId)
+    }
     // 终态进入结算状态机：只有首次接收才向渲染层/队列投递；重复或冲突不再重复投递。
     if (event.type === 'run.finished') {
       runProgress.markSettling(event.runId)
       // 第十八轮：把与本次运行绑定的任务计划闭环摘要并入 outcome，使结算、
       // SessionLog 与渲染层（TurnOutcomeBadge）使用同一份结构化判定依据。
       const boundTasks = taskStore.planForRun(event.sessionId, event.runId)
+      try {
+        if (taskStore.completeFinalReply(event, boundTasks)) {
+          pushToRenderers(SESSION_PUSH.TASK_PROGRESS, taskStore.progress(event.sessionId))
+          remoteService?.conversationChanged(event.sessionId)
+        }
+      } catch (error) {
+        console.warn('更新最终汇报步骤失败', error)
+      }
       const planSummary = summarizeTaskPlan(
         boundTasks.map((item) => ({ id: item.id, text: item.text, status: item.status, ...(item.blockReason ? { blockReason: item.blockReason } : {}) })),
         boundTasks.find((item) => item.goal?.trim())?.goal,
@@ -2154,6 +2248,8 @@ app.whenReady().then(async () => {
     interactions,
     attachmentService,
     referenceService,
+    coreRouter,
+    app.isPackaged,
     todoStore,
     mcpStore,
     taskStore,
@@ -2331,6 +2427,9 @@ app.whenReady().then(async () => {
   })
   registerProjectIpc(
     projectStore,
+    coreRouter,
+    platformDialogs,
+    platformOpener,
     () => projectWatcher.sync(projectStore.listProjects()),
     terminalCoordinator,
     (removedSessionIds, projectId) => {
@@ -2338,6 +2437,9 @@ app.whenReady().then(async () => {
       indexService.remove(removedSessionIds)
       indexService.sync()
       void executionRecordService.removeProject(projectId, removedSessionIds).catch(() => undefined)
+      for (const sessionId of removedSessionIds) {
+        void runtime.releaseSession(sessionId).catch(() => undefined)
+      }
     },
   )
   registerTerminalIpc(terminalService, terminalCoordinator, (focused, contents) => {
@@ -2369,6 +2471,18 @@ app.whenReady().then(async () => {
           }
         }),
     }),
+    coreRouter,
+    (event) => {
+      const ev = event as {
+        senderFrame?: { parent?: unknown; url?: string } | null
+        sender?: unknown
+      } | null
+      if (!ev?.senderFrame || ev.senderFrame.parent !== null || !ev.sender) return false
+      if (!BrowserWindow.fromWebContents(ev.sender as never)) return false
+      const devUrl = process.env.ELECTRON_RENDERER_URL
+      const url = ev.senderFrame.url ?? ''
+      return devUrl ? url.startsWith(devUrl) : url.startsWith('file://')
+    },
   )
   // 第二十六轮：数据与安全设置页（状态/诊断/真实后台备份恢复/迁移编排）。
   // 正式模式下生产准入门禁禁用加密操作；隔离实验模式可完整操作。
@@ -2378,13 +2492,14 @@ app.whenReady().then(async () => {
     protection: electronSafeStorage,
     platform: process.platform,
     appVersion: app.getVersion(),
-    onEvent: (event) => broadcastDataSecurityEvent(event),
+    onEvent: (event) => broadcastDataSecurityEvent(event, coreRouter),
   })
-  registerDataSecurityIpc(dataSecurityService)
+  registerDataSecurityIpc(dataSecurityService, coreRouter, platformDialogs, app.getPath('documents'))
   app.on('will-quit', () => dataSecurityService.dispose())
 
   registerStoreRecoveryIpc(
     projectStore,
+    coreRouter,
     () => {
       projectWatcher.sync(projectStore.listProjects())
       // 备份还原 / 索引重建后成员集可能变化：重新同步索引。
@@ -2415,6 +2530,18 @@ app.whenReady().then(async () => {
       await terminalService.dispose().catch(() => undefined)
       await runtime.stop().catch(() => undefined)
       await executionRecordService.dispose().catch(() => undefined)
+      // O6：加密存储若启用文本追加批量缓冲，退出前刷出，避免丢失缓冲行。
+      for (const storage of [
+        encryptionExperiment.auditLogStorage,
+        encryptionExperiment.terminalLogStorage,
+        encryptionExperiment.skillStorage,
+      ]) {
+        try {
+          storage?.flushTextAppends?.()
+        } catch {
+          // 刷出失败不阻断退出流程。
+        }
+      }
       // 索引 worker 置 clean_shutdown 后退出；超时/失败都不阻塞退出。
       let indexStopTimer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
@@ -2442,17 +2569,26 @@ app.whenReady().then(async () => {
         quitFlow = null
       })
   })
-  registerLibraryIpc(libraryService, (payload) =>
+  registerLibraryIpc(libraryService, coreRouter, (payload) =>
     pushToRenderers(LIBRARY_PUSH.CHANGED, payload),
   )
-  registerAttachmentIpc(attachmentService, projectStore)
-  registerReferenceIpc(referenceService, projectStore)
-  registerGrantIpc(sessionDirGrants)
-  registerHandoffIpc(projectHandoffs)
+  registerAttachmentIpc(attachmentService, projectStore, coreRouter, {
+    dialogs: platformDialogs,
+    opener: platformOpener,
+    readClipboard: () => clipboard.read(),
+    toPng: (bytes, mime) => (mime === 'image/png' ? bytes : nativeImage.createFromBuffer(bytes).toPNG()),
+  })
+  registerReferenceIpc(referenceService, projectStore, coreRouter, platformDialogs, platformOpener)
+  registerGrantIpc(sessionDirGrants, coreRouter, platformDialogs)
+  registerHandoffIpc(projectHandoffs, coreRouter)
   registerSessionIpc(
     sessionLog,
     projectStore,
     channelService,
+    coreRouter,
+    platformDialogs,
+    platformOpener,
+    app.getPath('documents'),
     todoStore,
     interactions,
     attachmentService,
@@ -2470,9 +2606,12 @@ app.whenReady().then(async () => {
     (sessionId) => turnQueue?.hasPending(sessionId) === true,
     // P1 搜索索引：检索优先走索引、分叉/删除同步失效；隔离实验模式回退扫描。
     encryptedStorageMode === 'blocked' ? undefined : indexService,
-    // 会话删除同步清理对应执行记录。
+    // 会话删除同步清理对应执行记录与运行时会话资源。
     (removedSessionIds) => {
       void executionRecordService.removeSessions(removedSessionIds).catch(() => undefined)
+      for (const sessionId of removedSessionIds) {
+        void runtime.releaseSession(sessionId).catch(() => undefined)
+      }
     },
     // 电脑端手动改步骤或撤销轮次回退步骤后，唤醒手机的长轮询订阅。
     (sessionId) => remoteService?.conversationChanged(sessionId),
@@ -2506,12 +2645,14 @@ app.whenReady().then(async () => {
       if (isWorkspacePending(project)) return '定时任务绑定的项目工作区待重新绑定/授权，已暂停调度'
       return null
     },
-    onChanged: () => broadcastSchedules(),
+    onChanged: () => broadcastSchedules(coreRouter),
   })
   registerScheduleIpc(
     scheduleStore,
     scheduler,
-    broadcastSchedules,
+    coreRouter,
+    platformDialogs,
+    () => broadcastSchedules(coreRouter),
     (projectId) => {
       const project = projectStore.getProject(projectId)
       return project !== undefined && !isWorkspacePending(project)
@@ -2580,21 +2721,22 @@ app.whenReady().then(async () => {
     backupTaskTestModeEnabled(process.env, app.isPackaged)
   ) {
     const backupTaskManager = createBackupTaskTestManager({
-      onEvent: (snapshot) => broadcastBackupTaskEvent(snapshot),
+      spawn: createElectronBackupTaskSpawner(),
+      onEvent: (snapshot) => broadcastBackupTaskEvent(snapshot, coreRouter),
     })
-    registerBackupTaskTestIpc(backupTaskManager)
+    registerBackupTaskTestIpc(backupTaskManager, coreRouter, app.isPackaged)
     app.on('will-quit', () => backupTaskManager.dispose())
   }
 
   // 外部接管：IPC 与 HTTP MCP 服务；启动时按已保存配置决定是否监听。
-  registerWorkerIpc(workerService, syncWorkerServer)
+  registerWorkerIpc(workerService, syncWorkerServer, coreRouter)
   void syncWorkerServer()
   app.on('will-quit', () => {
     void workerMcpServer?.stop()
   })
 
   // 移动远控：IPC、本机远程接入服务与托管 Bridge；启动时按已保存配置决定是否监听/启动。
-  registerRemoteIpc(mobileService, syncRemoteServer)
+  registerRemoteIpc(mobileService, syncRemoteServer, coreRouter)
   void syncRemoteServer()
   app.on('will-quit', () => {
     void mobileNetwork.sync(mobileService, false)
@@ -2643,11 +2785,24 @@ app.whenReady().then(async () => {
   }
 
   // 诊断摘要：只汇总环境、计数与错误码，不含提示词、文件内容与密钥。
-  registerUpdateIpc()
-  registerPiSdk(piManager)
+  registerUpdateIpc(coreRouter, {
+    version: app.getVersion(),
+    downloadsDir: app.getPath('downloads'),
+    fetch: (url, init) => net.fetch(url, init),
+    opener: platformOpener,
+  })
+  registerPiSdk(piManager, coreRouter, {
+    cliPath: app.isPackaged
+      ? join(process.resourcesPath, 'pi-npm', 'bin', 'npm-cli.js')
+      : join(__dirname, '../..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    notify: (title, body) => {
+      if (Notification.isSupported()) new Notification({ title, body }).show()
+    },
+  })
   registerDiagnosticsIpc(async () => {
     const state = await runtime.getState().catch(() => ({ status: 'unknown' }))
     const resources = await runtime.getResources().catch(() => undefined)
+    const workerMemory = await indexService.collectWorkerDiagnostics().catch(() => undefined)
     return collectDiagnostics({
       appVersion: app.getVersion(),
       platform: process.platform,
@@ -2662,6 +2817,7 @@ app.whenReady().then(async () => {
               backgroundJobsRunning: resources.backgroundJobs.running,
               backgroundJobsTotal: resources.backgroundJobs.total,
               shells: resources.shells,
+              ...(resources.memory ? { agentMemory: resources.memory } : {}),
             },
           }
         : {}),
@@ -2671,14 +2827,51 @@ app.whenReady().then(async () => {
         enabled: scheduleStore.list().filter((item) => item.enabled).length,
       },
       sections: { store: projectStore, log: sessionLog },
+      ...(encryptedStorageMode === 'blocked'
+        ? {}
+        : {
+            searchIndex: {
+              ...indexService.diagnostics(),
+              ...(workerMemory ? { workerMemory } : {}),
+            },
+          }),
+      executionRecords: executionRecordService.diagnostics(),
+      ...(getRendererStats() ? { rendererStats: getRendererStats() } : {}),
+      ...(profile
+        ? {
+            startup: {
+              points: profile.points
+                .filter((point) => point.phase !== 'sample')
+                .map(({ phase, ms, rss, heapUsed, external, arrayBuffers }) => ({
+                  phase,
+                  ms,
+                  rss,
+                  heapUsed,
+                  external,
+                  arrayBuffers,
+                })),
+            },
+          }
+        : {}),
+      ipc: { channels: ipcMetrics.snapshot().slice(0, 12) },
       activeSessionIds: [...new Set(runSessions.values())],
     })
+  }, coreRouter, {
+    version: app.getVersion(),
+    documentsDir: app.getPath('documents'),
+    dialogs: platformDialogs,
+    clipboard: platformClipboard,
+    opener: platformOpener,
+    cpuPercentForPid: (pid) => {
+      const usage = app.getAppMetrics().find(metric => metric.pid === pid)?.cpu.percentCPUUsage
+      return usage !== undefined && Number.isFinite(usage) && usage >= 0 ? usage : null
+    },
   })
 
-  registerSearchIndexIpc(indexService)
-  registerUsageIpc(usageService)
-  registerDiskIpc(projectStore)
-  registerFileIpc(projectStore, fileService)
+  registerSearchIndexIpc(indexService, coreRouter)
+  registerUsageIpc(usageService, coreRouter)
+  registerDiskIpc(projectStore, coreRouter, platformOpener)
+  registerFileIpc(projectStore, fileService, coreRouter, platformDialogs, platformOpener)
   registerGitIpc(
     projectStore,
     gitService,
@@ -2686,6 +2879,8 @@ app.whenReady().then(async () => {
     gitPrefs,
     () => projectWatcher.sync(projectStore.listProjects()),
     sessionRunning,
+    coreRouter,
+    platformDialogs,
     gitDraftStore,
   )
 
@@ -2752,35 +2947,58 @@ app.whenReady().then(async () => {
   registerMediaProtocol(mediaResolver)
   // 记忆管理 IPC 的可见范围与会话绑定一致：项目范围只认会话里保存的 projectId。
   registerMemoryIpc(memoryStore, {
+    router: coreRouter,
     resolveViewer: (sessionId) => {
       const session = projectStore.getSession(sessionId)
       return session ? viewerOfSession(session) : { sessionId }
     },
     onChanged: () => pushToRenderers(MEMORY_PUSH.CHANGED, {}),
   })
-  registerSkillIpc(skillStore, projectStore)
-  registerPluginIpc(pluginManager, {
+  registerSkillIpc(skillStore, projectStore, coreRouter, platformOpener)
+  registerPluginIpc(pluginManager, coreRouter, platformDialogs, app.getPath('documents'), {
     // 保留完整项目记录（含 workspaceBinding/linkedRoots）：插件发现过滤待授权项目，
     // 复制插件到项目必须按当前安装的写授权校验，不能用裁剪后的记录绕过只读。
     listProjects: () => projectStore.listProjects(),
   })
-  registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore)
+  registerAnalysisIpc(analysisService, expertStore, analysisBudgetStore, projectStore, coreRouter, platformDialogs, app.getPath('documents'))
+  registerMcpIpc(mcpStore, coreRouter)
+
+  // O4：非首屏必需任务排队，窗口加载完成后再逐项执行；NIOMA_STARTUP_DEFER=off 回退原同步顺序。
+  const deferStartupWork = process.env.NIOMA_STARTUP_DEFER !== 'off'
+  const startupQueue = new StartupTaskQueue({
+    defer: deferStartupWork,
+    onError: (name, error) => console.warn(`[startup] deferred task failed: ${name}`, error),
+  })
   // 启动对账：主进程重启意味着所有子会话都已结束，把「运行中」的任务标成阻塞，
   // 绝不自动重派写任务。
-  analysisService.reconcileAll()
-  registerMcpIpc(mcpStore)
-
-  projectWatcher.sync(projectStore.listProjects())
+  startupQueue.add('analysis-reconcile', () => analysisService.reconcileAll())
+  startupQueue.add('watcher-sync', () => projectWatcher.sync(projectStore.listProjects()))
+  // O1：首次启动为会话生成的 last-run 缓存延后到首屏后批量落盘，避免拖慢窗口创建。
+  startupQueue.add('last-run-cache-flush', () => {
+    sessionLog.flushLastRunCaches()
+  })
+  profile?.mark('watcher')
 
   mainWindow = createWindow()
+  profile?.mark('window')
+  if (profile) mainWindow.webContents.once('did-finish-load', () => profile.mark('loaded'))
+  // 窗口首帧完成后再逐项执行非首屏任务，避免与首屏渲染/加载争抢主线程与磁盘。
+  if (deferStartupWork) {
+    const runDeferredTasks = (): void => startupQueue.run()
+    if (mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once('did-finish-load', () => setTimeout(runDeferredTasks, 0))
+    } else {
+      setTimeout(runDeferredTasks, 0)
+    }
+  }
   mainWindowInitialized = true
   void piManager.ready()
   if (pendingWindowWake) {
     pendingWindowWake = false
     summonWindow()
   }
-  // 非首屏必要的清理放到窗口创建之后：启动不再同步扫描目录/清理过期文件。
-  setImmediate(() => {
+  // 非首屏必要的清理放到窗口加载之后：启动不再同步扫描目录/清理过期文件。
+  startupQueue.add('cleanup', () => {
     cleanSpillDirs(join(getConfigDir(), 'spill'))
     if (encryptionExperiment.rootDir) cleanSpillDirs(join(encryptionExperiment.rootDir, 'spill'))
     cleanProcessRegistries(join(getConfigDir(), 'processes'), SPILL_MAX_AGE_MS)

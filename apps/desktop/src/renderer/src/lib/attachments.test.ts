@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { clipboardFileHint, splitTransferFiles, wechatDropHint } from './attachments'
+import {
+  bytesToBase64,
+  clipboardFileHint,
+  encodeBytesAsBase64Chunked,
+  splitTransferFiles,
+  wechatDropHint,
+} from './attachments'
 
 describe('splitTransferFiles', () => {
   it('keeps empty files and ignores text items when matching directory entries', () => {
@@ -64,4 +70,18 @@ it('gives destination-specific guidance without exposing WeChat paths', () => {
   expect(wechatDropHint('EPERM: copyfile ' + path, true)).toContain('拖入项目')
   expect(wechatDropHint(path)).not.toContain('private-id')
   expect(wechatDropHint('/tmp/a.png')).toBeUndefined()
+})
+
+
+describe('base64 分块编码（O7 草稿附件读取）', () => {
+  it('不同长度（含跨分块边界）与标准 base64 编码逐字符一致', () => {
+    const sizes = [0, 1, 2, 3, 24_575, 24_576, 24_577, 100_000]
+    for (const size of sizes) {
+      const bytes = new Uint8Array(size)
+      for (let i = 0; i < size; i += 1) bytes[i] = (i * 37 + 11) % 256
+      const expected = Buffer.from(bytes).toString('base64')
+      expect(bytesToBase64(bytes)).toBe(expected)
+      expect(encodeBytesAsBase64Chunked(bytes)).toBe(expected)
+    }
+  })
 })

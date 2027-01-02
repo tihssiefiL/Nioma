@@ -129,6 +129,8 @@ export interface SessionChatState {
    * instead of a misleading "send a message" empty state.
    */
   loaded: boolean
+  /** 是否还有更早的历史页尚未加载（O12 分页首载）。 */
+  historyHasMore?: boolean
 }
 
 export function createSessionChat(): SessionChatState {
@@ -813,7 +815,14 @@ function turnsToMessages(turns: readonly TurnRecord[]): ChatMessage[] {
 
 export function applyHistory(state: SessionChatState, turns: TurnRecord[]): SessionChatState {
   if (state.loaded) return state
+  return mergeFullHistory(state, turns)
+}
 
+/**
+ * 用完整历史重建消息列表并清除分页标记：保留尚未落盘的实时轮次，
+ * 其余元数据与 applyHistory 一致。分页首载后回退完整加载或跳转到旧轮次时使用。
+ */
+export function mergeFullHistory(state: SessionChatState, turns: TurnRecord[]): SessionChatState {
   const restored = turnsToMessages(turns)
   const persisted = new Set(turns.map((turn) => turn.id))
   // Live-only turns: streamed but not yet appended to the log (mid-flight
@@ -831,12 +840,45 @@ export function applyHistory(state: SessionChatState, turns: TurnRecord[]): Sess
   return {
     ...state,
     loaded: true,
+    historyHasMore: false,
     messages: [...restored, ...liveOnly],
     changes: liveOnly.length > 0 ? state.changes : (lastTurn?.changes ?? []),
     toolSteps: liveOnly.length > 0 ? state.toolSteps : (lastTurn?.steps ?? []),
     liveChanges: liveOnly.length > 0 ? state.liveChanges : [],
     turnId: liveOnly.length > 0 ? state.turnId : (lastTurn?.id ?? null),
     ...(restoredContext && !state.context ? { context: restoredContext } : {}),
+  }
+}
+
+/** 首屏分页历史应用：与 applyHistory 合并语义一致，并记录是否还有更早页。 */
+export function applyHistoryPage(
+  state: SessionChatState,
+  turns: TurnRecord[],
+  hasMore: boolean,
+): SessionChatState {
+  const next = state.loaded ? state : applyHistory(state, turns)
+  return next.historyHasMore === hasMore ? next : { ...next, historyHasMore: hasMore }
+}
+
+/**
+ * 向前翻页：把更早一页的轮次按时间顺序插到现有消息前面。
+ * 按 turnId / 消息 id 去重，保留现有消息、实时状态与最新一轮元数据；不修改入参。
+ */
+export function prependHistoryPage(
+  state: SessionChatState,
+  turns: TurnRecord[],
+  hasMore: boolean,
+): SessionChatState {
+  const existingTurnIds = new Set(
+    state.messages.map((message) => message.turnId).filter((id): id is string => Boolean(id)),
+  )
+  const freshTurns = turns.filter((turn) => !existingTurnIds.has(turn.id))
+  const existingMessageIds = new Set(state.messages.map((message) => message.id))
+  const older = turnsToMessages(freshTurns).filter((message) => !existingMessageIds.has(message.id))
+  return {
+    ...state,
+    messages: older.length > 0 ? [...older, ...state.messages] : state.messages,
+    historyHasMore: hasMore,
   }
 }
 
@@ -858,6 +900,7 @@ export function replaceWithHistory(
   return {
     ...state,
     loaded: true,
+    historyHasMore: false,
     messages: turnsToMessages(turns),
     changes: lastTurn?.changes ?? [],
     toolSteps: lastTurn?.steps ?? [],

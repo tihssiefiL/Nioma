@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isNewLayoutRevision } from './page-session'
+import { isNewLayoutRevision } from '../ipc/electron-page-session'
 
 /**
  * 布局代际：晚到的旧布局必须被丢弃。

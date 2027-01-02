@@ -1,16 +1,10 @@
-import { BrowserWindow, ipcMain } from 'electron'
 import {
   STORE_RECOVERY_IPC,
   type StoreRebuildCandidate,
   type StoreRecoveryStatus,
 } from '@nioma/protocol'
 import type { ProjectSessionStore } from '../services/project-session-store'
-
-function notifyChanged(): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(STORE_RECOVERY_IPC.CHANGED)
-  }
-}
+import type { CoreIpcRouter } from '../core/ipc-router'
 
 /**
  * 项目/会话索引损坏后的恢复入口。
@@ -21,15 +15,19 @@ function notifyChanged(): void {
  */
 export function registerStoreRecoveryIpc(
   store: ProjectSessionStore,
+  router: CoreIpcRouter,
   onProjectsChanged?: () => void,
   /** 索引恢复后的终端校验：失效实例停止接受输入并清理。 */
   onIndexRecovered?: () => void,
 ): void {
   let pendingRebuild: StoreRebuildCandidate | null = null
+  const notifyChanged = (): void => {
+    router.broadcast(STORE_RECOVERY_IPC.CHANGED, undefined)
+  }
 
-  ipcMain.handle(STORE_RECOVERY_IPC.STATUS, (): StoreRecoveryStatus => store.getRecoveryStatus())
+  router.handle(STORE_RECOVERY_IPC.STATUS, (): StoreRecoveryStatus => store.getRecoveryStatus())
 
-  ipcMain.handle(STORE_RECOVERY_IPC.RESTORE_BACKUP, (): StoreRecoveryStatus => {
+  router.handle(STORE_RECOVERY_IPC.RESTORE_BACKUP, (): StoreRecoveryStatus => {
     const status = store.restoreFromBackup()
     notifyChanged()
     onProjectsChanged?.()
@@ -37,12 +35,12 @@ export function registerStoreRecoveryIpc(
     return status
   })
 
-  ipcMain.handle(STORE_RECOVERY_IPC.PREVIEW_REBUILD, (): StoreRebuildCandidate => {
+  router.handle(STORE_RECOVERY_IPC.PREVIEW_REBUILD, (): StoreRebuildCandidate => {
     pendingRebuild = store.previewRebuild()
     return pendingRebuild
   })
 
-  ipcMain.handle(STORE_RECOVERY_IPC.APPLY_REBUILD, (): StoreRecoveryStatus => {
+  router.handle(STORE_RECOVERY_IPC.APPLY_REBUILD, (): StoreRecoveryStatus => {
     if (!pendingRebuild) throw new Error('请先生成重建预览')
     const status = store.applyRebuild(pendingRebuild)
     pendingRebuild = null

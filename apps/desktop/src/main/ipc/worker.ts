@@ -1,4 +1,3 @@
-import { BrowserWindow, ipcMain } from 'electron'
 import {
   WORKER_IPC,
   WORKER_PUSH,
@@ -11,6 +10,7 @@ import {
   type WorkerTaskEvent,
 } from '@nioma/protocol'
 import type { WorkerService } from '../services/worker/worker-service'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
 
 function assertId(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${label}无效`)
@@ -18,20 +18,22 @@ function assertId(value: unknown, label: string): string {
 }
 
 /** 配置、客户端或任务变化时通知所有窗口刷新。 */
-export function broadcastWorkerChanged(): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(WORKER_PUSH.CHANGED)
-  }
+export function broadcastWorkerChanged(router: CoreIpcRouter): void {
+  router.broadcast(WORKER_PUSH.CHANGED, undefined)
 }
 
 export function registerWorkerIpc(
   service: WorkerService,
   syncServer: () => Promise<void>,
-  broadcast: () => void = broadcastWorkerChanged,
+  router: CoreIpcRouter,
+  broadcast: () => void = () => broadcastWorkerChanged(router),
 ): void {
-  ipcMain.handle(WORKER_IPC.STATUS, (): WorkerConfigSnapshot => service.snapshot())
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
+  handle(WORKER_IPC.STATUS, (): WorkerConfigSnapshot => service.snapshot())
 
-  ipcMain.handle(WORKER_IPC.SAVE_CONFIG, async (_event, config: unknown): Promise<WorkerConfigSnapshot> => {
+  handle(WORKER_IPC.SAVE_CONFIG, async (_event, config: unknown): Promise<WorkerConfigSnapshot> => {
     service.saveConfig(config)
     // 开关或端口变化要立刻反映到 HTTP 服务上，失败原因写回快照的 error 字段。
     await syncServer()
@@ -39,7 +41,7 @@ export function registerWorkerIpc(
     return service.snapshot()
   })
 
-  ipcMain.handle(
+  handle(
     WORKER_IPC.CREATE_CLIENT,
     (_event, kind: unknown, name: unknown): { client: WorkerClient; token: string } => {
       const created = service.createClient(kind, name)
@@ -48,13 +50,13 @@ export function registerWorkerIpc(
     },
   )
 
-  ipcMain.handle(WORKER_IPC.REVOKE_CLIENT, (_event, clientId: unknown): boolean => {
+  handle(WORKER_IPC.REVOKE_CLIENT, (_event, clientId: unknown): boolean => {
     const revoked = service.revokeClient(assertId(clientId, '客户端 ID'))
     broadcast()
     return revoked
   })
 
-  ipcMain.handle(
+  handle(
     WORKER_IPC.REGENERATE_TOKEN,
     (_event, clientId: unknown): { client: WorkerClient; token: string } | null => {
       const rotated = service.regenerateToken(assertId(clientId, '客户端 ID'))
@@ -63,29 +65,29 @@ export function registerWorkerIpc(
     },
   )
 
-  ipcMain.handle(WORKER_IPC.LIST_TASKS, (): WorkerTask[] => service.listTasks({ limit: 100 }))
+  handle(WORKER_IPC.LIST_TASKS, (): WorkerTask[] => service.listTasks({ limit: 100 }))
 
-  ipcMain.handle(WORKER_IPC.GET_TASK, (_event, taskId: unknown): WorkerTask => {
+  handle(WORKER_IPC.GET_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.getTask(assertId(taskId, '任务 ID'))
   })
 
-  ipcMain.handle(WORKER_IPC.CANCEL_TASK, (_event, taskId: unknown): WorkerTask => {
+  handle(WORKER_IPC.CANCEL_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.cancelTask(assertId(taskId, '任务 ID'))
   })
 
-  ipcMain.handle(WORKER_IPC.RETRY_TASK, (_event, taskId: unknown): WorkerTask => {
+  handle(WORKER_IPC.RETRY_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.retryTask(assertId(taskId, '任务 ID'))
   })
 
-  ipcMain.handle(WORKER_IPC.PAUSE_TASK, (_event, taskId: unknown): WorkerTask => {
+  handle(WORKER_IPC.PAUSE_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.pauseTask(assertId(taskId, '任务 ID'))
   })
 
-  ipcMain.handle(WORKER_IPC.RESUME_TASK, (_event, taskId: unknown): WorkerTask => {
+  handle(WORKER_IPC.RESUME_TASK, (_event, taskId: unknown): WorkerTask => {
     return service.resumeTask(assertId(taskId, '任务 ID'))
   })
 
-  ipcMain.handle(
+  handle(
     WORKER_IPC.SET_CLIENT_PERMISSIONS,
     (_event, clientId: unknown, patch: unknown): WorkerClient => {
       const updated = service.updateClientPermissions(assertId(clientId, '客户端 ID'), (patch ?? {}) as Record<string, unknown>)
@@ -95,23 +97,23 @@ export function registerWorkerIpc(
     },
   )
 
-  ipcMain.handle(WORKER_IPC.LIST_AUDIT, (_event, filter: unknown): WorkerAuditEntry[] => {
+  handle(WORKER_IPC.LIST_AUDIT, (_event, filter: unknown): WorkerAuditEntry[] => {
     return service.listAudit((filter ?? {}) as { clientId?: string; action?: string; result?: string; limit?: number })
   })
 
-  ipcMain.handle(WORKER_IPC.LIST_EVENTS, (_event, filter: unknown): WorkerTaskEvent[] => {
+  handle(WORKER_IPC.LIST_EVENTS, (_event, filter: unknown): WorkerTaskEvent[] => {
     return service.recentEvents((filter ?? {}) as { taskId?: string; limit?: number })
   })
 
-  ipcMain.handle(WORKER_IPC.LIST_INTERACTIONS, (): WorkerPendingInteraction[] => {
+  handle(WORKER_IPC.LIST_INTERACTIONS, (): WorkerPendingInteraction[] => {
     return service.listAllPendingInteractions()
   })
 
-  ipcMain.handle(WORKER_IPC.LIST_PROJECT_REQUESTS, (): WorkerProjectRequest[] => {
+  handle(WORKER_IPC.LIST_PROJECT_REQUESTS, (): WorkerProjectRequest[] => {
     return service.listProjectRequests()
   })
 
-  ipcMain.handle(
+  handle(
     WORKER_IPC.DECIDE_PROJECT_REQUEST,
     (_event, requestId: unknown, approve: unknown): WorkerProjectRequest => {
       const decided = service.decideProjectRequest(assertId(requestId, '申请 ID'), approve === true)

@@ -249,11 +249,23 @@ interface UsageRow {
 
 const LEDGER_SOURCE_KEY = 'ledger'
 const MAX_INDEX_ATTEMPTS = 3
+// O5 实测：200 会话按需建索引时，100 会话/4MiB 批预算峰值约 +164 MiB；
+// 20 会话/512KiB 批预算把峰值压到约 +61 MiB（总 RSS 292 vs 396 MiB），
+// 总耗时基本持平（约 8.1s）。仍可通过环境变量/构造参数覆盖。
 const DEFAULT_BATCH_LIMITS: Required<SearchIndexBatchLimits> = {
-  maxSessions: 100,
-  maxTextBytes: 4 * 1024 * 1024,
+  maxSessions: 20,
+  maxTextBytes: 512 * 1024,
   maxDurationMs: 100,
 }
+// O5/O10 实测调优：SQLite 页缓存上限（KiB）。默认 4 MiB（实测按需索引峰值
+// 比 16 MiB 缓存低约 17 MiB，耗时增加约 0.5s），可用环境变量覆盖。
+function cacheSizeKib(): number {
+  const raw = process.env.NIOMA_SEARCH_INDEX_CACHE_KIB
+  if (raw === undefined || raw.trim() === '') return 4096
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 512 ? Math.floor(value) : 4096
+}
+
 const PREFIX_HASH_BYTES = 4096
 const TAIL_HASH_BYTES = 4096
 const DEFAULT_USAGE_CHUNK_BYTES = 4 * 1024 * 1024
@@ -571,7 +583,7 @@ export class SearchIndexEngine {
       db.pragma('journal_mode = WAL')
       db.pragma('synchronous = NORMAL')
       db.pragma('busy_timeout = 5000')
-      db.pragma('cache_size = -16000')
+      db.pragma(`cache_size = -${cacheSizeKib()}`)
 
       this.initializeSchema(db)
       return db
@@ -1880,6 +1892,24 @@ export class SearchIndexEngine {
 
   getLastErrorCode(): string | undefined {
     return this.lastErrorCode
+  }
+
+  /** 诊断用 SQLite 页级数字（不返回任何内容）；库未打开或 PRAGMA 失败时省略。 */
+  diagnostics(): { sqlitePages?: number; sqlitePageSize?: number; sqliteCachePages?: number } {
+    const db = this.db
+    if (!db) return {}
+    try {
+      const pages = Number(db.pragma('page_count', { simple: true }))
+      const size = Number(db.pragma('page_size', { simple: true }))
+      const cache = Number(db.pragma('cache_size', { simple: true }))
+      return {
+        ...(Number.isFinite(pages) && pages >= 0 ? { sqlitePages: pages } : {}),
+        ...(Number.isFinite(size) && size > 0 ? { sqlitePageSize: size } : {}),
+        ...(Number.isFinite(cache) ? { sqliteCachePages: Math.abs(cache) } : {}),
+      }
+    } catch {
+      return {}
+    }
   }
 
   /** 显式重建：可带新密钥轮换；删除旧库（含 WAL/SHM）后按当前成员全量重扫。 */

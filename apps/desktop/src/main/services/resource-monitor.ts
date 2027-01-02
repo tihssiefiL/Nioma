@@ -1,12 +1,30 @@
-import { app, dialog, ipcMain } from 'electron'
 import { Worker } from 'node:worker_threads'
 import { join } from 'node:path'
 import { DIAGNOSTICS_IPC, type ResourceMarker } from '@nioma/protocol'
 import { resourcePoint } from './resource-history'
+import type { CoreIpcRouter } from '../core/ipc-router'
 
-export function startResourceMonitor(entry: string, logs: string | undefined, agentPid: () => number | undefined) {
+export interface ResourceMonitorDeps {
+  version: string
+  documentsDir: string
+  getAppMetrics: () => Parameters<typeof resourcePoint>[0]
+  showSaveDialog: (options: {
+    title: string
+    defaultPath: string
+    filters: Array<{ name: string; extensions: string[] }>
+  }) => Promise<{ canceled: boolean; filePath?: string }>
+  router: CoreIpcRouter
+}
+
+export function startResourceMonitor(
+  entry: string,
+  logs: string | undefined,
+  agentPid: () => number | undefined,
+  terminalPid: (() => number | undefined) | undefined,
+  deps: ResourceMonitorDeps,
+) {
   const boot = Date.now()
-  const worker = new Worker(entry, { workerData: { dir: logs, version: app.getVersion() } })
+  const worker = new Worker(entry, { workerData: { dir: logs, version: deps.version } })
   const pending = new Map<number, (result?: unknown) => void>()
   let seq = 0
   let active = true
@@ -40,7 +58,9 @@ export function startResourceMonitor(entry: string, logs: string | undefined, ag
   function sample(minMs: number) {
     if (!active || performance.now() - last < minMs) return
     try {
-      worker.postMessage({ row: resourcePoint(app.getAppMetrics(), agentPid(), boot) })
+      worker.postMessage({
+        row: resourcePoint(deps.getAppMetrics(), agentPid(), boot, Date.now(), process.memoryUsage(), terminalPid?.()),
+      })
       last = performance.now()
     } catch { /* 进程退出时允许单次采样失败 */ }
     clearTimeout(timer)
@@ -49,14 +69,14 @@ export function startResourceMonitor(entry: string, logs: string | undefined, ag
   }
   mark('start')
   sample(0)
-  ipcMain.handle(DIAGNOSTICS_IPC.RESOURCES, (_, since: unknown) => {
+  deps.router.handle(DIAGNOSTICS_IPC.RESOURCES, (_, since: unknown) => {
     sample(1500)
     return request({ since: typeof since === 'number' && Number.isSafeInteger(since) ? since : 0 })
   })
-  ipcMain.handle(DIAGNOSTICS_IPC.EXPORT_RESOURCES, async () => {
-    const { canceled, filePath } = await dialog.showSaveDialog({
+  deps.router.handle(DIAGNOSTICS_IPC.EXPORT_RESOURCES, async () => {
+    const { canceled, filePath } = await deps.showSaveDialog({
       title: '导出资源诊断包',
-      defaultPath: join(app.getPath('documents'), 'nioma-resources-' + new Date().toISOString().slice(0, 10) + '.json'),
+      defaultPath: join(deps.documentsDir, 'nioma-resources-' + new Date().toISOString().slice(0, 10) + '.json'),
       filters: [{ name: 'JSON', extensions: ['json'] }],
     })
     if (canceled || !filePath) return false

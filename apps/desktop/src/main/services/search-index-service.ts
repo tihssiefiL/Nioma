@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import {
@@ -18,6 +18,7 @@ import {
 } from '../storage/search-index-key'
 import {
   isWorkerResponse,
+  isWorkerDiagnostics,
   isWorkerStatusMessage,
   type MainToWorker,
   type QueryOptions,
@@ -99,6 +100,46 @@ export interface SearchIndexServiceOptions {
   maxRestartAttempts?: number
   now?: () => number
   keyStore?: SearchIndexKeyStore
+  /** 可选：覆盖 worker 引擎默认批预算（会话数 / 文本字节 / 单批耗时）。 */
+  batchLimits?: { maxSessions?: number; maxTextBytes?: number; maxDurationMs?: number }
+  /**
+   * 按需启动：未启动时收到 search/usageSummary 自动拉起 worker（首次仍回退扫描/账本）。
+   * 用于把索引启动从启动窗口移出，只在用户用到搜索/用量时承担成本。
+   */
+  startOnDemand?: boolean
+  /**
+   * 空闲关闭 worker 的时间（毫秒）；0 表示禁用（常驻）。
+   * 缺省读 NIOMA_SEARCH_INDEX_IDLE_TIMEOUT_MS，未设置则为 5 分钟。
+   */
+  idleTimeoutMs?: number
+}
+
+/** 从环境变量读取批预算覆盖（NIOMA_SEARCH_INDEX_BATCH_SESSIONS / _BYTES / _MS）。 */
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
+
+function searchIndexIdleTimeoutFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.NIOMA_SEARCH_INDEX_IDLE_TIMEOUT_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_IDLE_TIMEOUT_MS
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : DEFAULT_IDLE_TIMEOUT_MS
+}
+
+export function searchIndexBatchLimitsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): { maxSessions?: number; maxTextBytes?: number; maxDurationMs?: number } | undefined {
+  const limits: { maxSessions?: number; maxTextBytes?: number; maxDurationMs?: number } = {}
+  const parse = (raw: string | undefined): number | undefined => {
+    if (raw === undefined || raw.trim() === '') return undefined
+    const value = Number(raw)
+    return Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined
+  }
+  const maxSessions = parse(env.NIOMA_SEARCH_INDEX_BATCH_SESSIONS)
+  const maxTextBytes = parse(env.NIOMA_SEARCH_INDEX_BATCH_BYTES)
+  const maxDurationMs = parse(env.NIOMA_SEARCH_INDEX_BATCH_MS)
+  if (maxSessions !== undefined) limits.maxSessions = maxSessions
+  if (maxTextBytes !== undefined) limits.maxTextBytes = maxTextBytes
+  if (maxDurationMs !== undefined) limits.maxDurationMs = maxDurationMs
+  return Object.keys(limits).length > 0 ? limits : undefined
 }
 
 interface PendingRequest {
@@ -145,7 +186,12 @@ function isUsageSummary(value: unknown): value is UsageSummary {
 }
 
 function defaultWorkerFactory(workerPath: string): SearchIndexWorkerPort {
-  const worker = new Worker(workerPath)
+  // 可选：限制 worker isolate 堆上限（MiB），用于压低索引构建峰值；默认不限制。
+  const rawHeap = process.env.NIOMA_SEARCH_INDEX_WORKER_HEAP_MB
+  const heapMb = rawHeap !== undefined && rawHeap.trim() !== '' ? Number(rawHeap) : NaN
+  const worker = Number.isFinite(heapMb) && heapMb >= 32
+    ? new Worker(workerPath, { resourceLimits: { maxOldGenerationSizeMb: Math.floor(heapMb) } })
+    : new Worker(workerPath)
   return {
     postMessage: (message) => worker.postMessage(message),
     onMessage: (listener) => {
@@ -179,6 +225,8 @@ export class SearchIndexService {
   private readonly restartBaseDelayMs: number
   private readonly restartMaxDelayMs: number
   private readonly maxRestartAttempts: number
+  private readonly idleTimeoutMs: number
+  private readonly diagnosticsTimeoutMs: number
   private readonly sessionSource: { kind: 'encrypted-append'; rootDir: string } | undefined
 
   private currentStatus: SearchIndexStatus = { ...INACTIVE_STATUS }
@@ -198,6 +246,9 @@ export class SearchIndexService {
 
   private touchTimer: ReturnType<typeof setTimeout> | null = null
   private readonly pendingTouches = new Set<string>()
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  /** 空闲关闭后再次查询时自动拉起 worker（即使 startOnDemand 关闭）。 */
+  private idleStopped = false
 
   /** 主进程已知的会话成员集合（来自 sync / remove / touch）。 */
   private members = new Set<string>()
@@ -230,6 +281,8 @@ export class SearchIndexService {
     this.restartBaseDelayMs = options.restartBaseDelayMs ?? 500
     this.restartMaxDelayMs = options.restartMaxDelayMs ?? 30000
     this.maxRestartAttempts = options.maxRestartAttempts ?? 5
+    this.idleTimeoutMs = options.idleTimeoutMs ?? searchIndexIdleTimeoutFromEnv()
+    this.diagnosticsTimeoutMs = 300
     this.sessionSource = options.sessionSource
   }
 
@@ -244,6 +297,7 @@ export class SearchIndexService {
       return
     }
     this.active = true
+    this.idleStopped = false
     this.restartAttempts = 0
     this.consecutiveQueryTimeouts = 0
     this.clearRestartTimer()
@@ -262,6 +316,7 @@ export class SearchIndexService {
   async stop(): Promise<void> {
     this.active = false
     this.consecutiveQueryTimeouts = 0
+    this.clearIdleTimer()
     this.clearRestartTimer()
     if (this.touchTimer) {
       clearTimeout(this.touchTimer)
@@ -293,12 +348,14 @@ export class SearchIndexService {
 
   /** 日志/轮次变化（防抖合并后通知 worker 增量索引）。 */
   touch(sessionId: string): void {
-    if (!this.active) return
     // 已删除会话的日志仍可能被运行中的轮次/残留队列写入：不能借 touch 重新加入成员
     //（否则会把已删内容重新索引回派生库，直到下一次 sync 才清掉）。
     if (this.options.sessionIds && !this.options.sessionIds().includes(sessionId)) return
+    // worker 尚未启动或已空闲关闭时也记录变更，下次启动后由 afterReady 补发。
     this.pendingTouches.add(sessionId)
     if (this.membersKnown) this.members.add(sessionId)
+    if (!this.active) return
+    this.scheduleIdleStop()
     if (this.touchTimer) clearTimeout(this.touchTimer)
     this.touchTimer = setTimeout(() => {
       this.touchTimer = null
@@ -315,6 +372,7 @@ export class SearchIndexService {
       this.pendingTouches.delete(id)
     }
     if (!this.active || !this.workerReady || !this.worker) return
+    this.scheduleIdleStop()
     void this.requestRaw(
       (id) => ({ id, type: 'remove', sessionIds: [...removed] }),
       this.syncTimeoutMs,
@@ -336,6 +394,7 @@ export class SearchIndexService {
       this.membersKnown = true
     }
     if (!this.active || !this.workerReady || !this.worker) return
+    this.scheduleIdleStop()
     const target = ids ?? (this.membersKnown ? [...this.members] : null)
     if (target) this.sendSync(target)
   }
@@ -344,11 +403,13 @@ export class SearchIndexService {
 
   /** 索引可用时返回与 `searchSessions` 深等的结果；不可用/失败/短查询返回 null。 */
   async search(input: SearchIndexSearchInput): Promise<SessionSearchResult | null> {
+    if (!this.active && (this.options.startOnDemand || this.idleStopped)) this.start()
     const needle = input.query.trim().toLowerCase()
     if (!needle) return { hits: [], scanned: 0, skipped: 0, truncated: false }
     // trigram 无法表示 <3 码点的子串：整次回退来源扫描。
     if ([...needle].length < 3) return null
     if (!this.active || !this.workerReady || !this.worker) return null
+    this.scheduleIdleStop()
 
     const options: QueryOptions = {}
     if (input.options.limit !== undefined) options.limit = input.options.limit
@@ -383,7 +444,9 @@ export class SearchIndexService {
 
   /** 用量索引路径：成功返回与 `aggregateUsage(ledger.readAll(), ...)` 深等的汇总。 */
   async usageSummary(input: SearchIndexUsageInput): Promise<UsageSummary | null> {
+    if (!this.active && (this.options.startOnDemand || this.idleStopped)) this.start()
     if (!this.active || !this.workerReady || !this.worker) return null
+    this.scheduleIdleStop()
     const response = await this.requestRaw(
       (id) => ({
         id,
@@ -408,6 +471,38 @@ export class SearchIndexService {
 
   status(): SearchIndexStatus {
     return this.getStatusSnapshot()
+  }
+
+  /** 向 worker 线程请求自报内存（短超时，失败/未启动返回 undefined）。 */
+  async collectWorkerDiagnostics(): Promise<import('./search-index/messages').WorkerDiagnostics | undefined> {
+    if (!this.active || !this.workerReady || !this.worker) return undefined
+    try {
+      const response = await this.requestRaw((id) => ({ id, type: 'diagnostics' }), this.diagnosticsTimeoutMs)
+      if (!response || !response.ok || !isWorkerDiagnostics(response.result)) return undefined
+      return response.result
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 诊断用纯数字快照：状态、worker 是否活动与索引库文件大小（不打开 DB）。 */
+  diagnostics(): import('@nioma/protocol').DiagnosticsSearchIndex {
+    const status = this.getStatusSnapshot()
+    let dbBytes: number | undefined
+    try {
+      const info = statSync(this.dbPath)
+      if (info.isFile()) dbBytes = info.size
+    } catch {
+      // 库文件尚未创建或已清理。
+    }
+    return {
+      state: status.state,
+      indexedSessions: status.indexedSessions,
+      staleSessions: status.staleSessions,
+      pendingJobs: status.pendingJobs,
+      active: this.active,
+      ...(dbBytes !== undefined ? { dbBytes } : {}),
+    }
   }
 
   onStatus(listener: (status: SearchIndexStatus) => void): () => void {
@@ -482,6 +577,7 @@ export class SearchIndexService {
       this.setState({ state: 'ready', reasonCode: undefined, lastErrorCode: undefined })
       this.applyStats(response.result)
       this.afterReady()
+      this.scheduleIdleStop()
       return
     }
 
@@ -592,6 +688,7 @@ export class SearchIndexService {
         keyId: material.keyId,
         sessionsDir: this.sessionsDir,
         ledgerPath: this.ledgerPath,
+        ...(this.options.batchLimits ? { batchLimits: this.options.batchLimits } : {}),
         ...(this.sessionSource ? { sessionSource: this.sessionSource } : {}),
       }),
       this.initTimeoutMs,
@@ -641,6 +738,7 @@ export class SearchIndexService {
       this.setState({ state: 'ready', reasonCode: undefined, lastErrorCode: undefined })
       this.applyStats(response.result)
       this.afterReady()
+      this.scheduleIdleStop()
       return true
     })
   }
@@ -684,6 +782,31 @@ export class SearchIndexService {
     })
   }
 
+  /** 重置空闲关闭计时；禁用（<=0）或未运行时清理计时器。 */
+  private scheduleIdleStop(): void {
+    this.clearIdleTimer()
+    if (this.idleTimeoutMs <= 0 || !this.active || !this.worker) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null
+      if (!this.active || !this.worker) return
+      if (!this.workerReady || this.pending.size > 0 || this.currentStatus.pendingJobs > 0) {
+        this.scheduleIdleStop()
+        return
+      }
+      // 空闲关闭：释放 worker 线程与 SQLite 连接内存；下次查询按需重新拉起。
+      this.idleStopped = true
+      void this.stop().catch(() => undefined)
+    }, this.idleTimeoutMs)
+    this.idleTimer.unref?.()
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
+
   private attachWorker(worker: SearchIndexWorkerPort): void {
     worker.onMessage((message) => this.onWorkerMessage(worker, message))
     worker.onError(() => this.onWorkerFailure(worker, 'WORKER_EXITED'))
@@ -696,6 +819,8 @@ export class SearchIndexService {
       if (!this.workerReady) return
       this.applyStats(raw.stats)
       if (raw.lastErrorCode !== undefined) this.setState({ lastErrorCode: raw.lastErrorCode })
+      // 后台建索引推送说明 worker 仍在工作，重置空闲计时。
+      this.scheduleIdleStop()
       return
     }
     if (!isWorkerResponse(raw)) return
@@ -708,6 +833,7 @@ export class SearchIndexService {
 
   private onWorkerFailure(worker: SearchIndexWorkerPort, reason: SearchIndexReasonCode): void {
     if (this.worker !== worker) return
+    this.clearIdleTimer()
     this.worker = null
     this.workerReady = false
     this.clearPendingRequests()

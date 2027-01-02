@@ -85,6 +85,10 @@ export interface ExecutionRecordServiceOptions {
   onPolicyChanged?: (policy: ExecutionCapturePolicy) => void
   autoMaintenance?: boolean
   maintenanceIntervalMs?: number
+  /** 惰性执行记录初始化（缺省按环境变量开启）；测试可显式关闭。 */
+  lazyInit?: boolean
+  /** 惰性模式下启动后自动补做磁盘对账的延迟；负数表示禁用自动补做。 */
+  deferredReconcileDelayMs?: number
 }
 
 interface OmissionResult {
@@ -205,11 +209,13 @@ export class ExecutionRecordService {
   private readonly onPolicyChanged?: (policy: ExecutionCapturePolicy) => void
   private readonly autoMaintenance: boolean
   private readonly maintenanceIntervalMs: number
+  private readonly deferredReconcileDelayMs: number
 
   private queue: TimelineRunDelta[] = []
   private flushChain: Promise<void> = Promise.resolve()
   private flushTimer: ReturnType<typeof setTimeout> | undefined
   private maintenanceTimer: ReturnType<typeof setInterval> | undefined
+  private deferredReconcileTimer: ReturnType<typeof setTimeout> | undefined
   private dirty = new Set<string>()
   private activeKeys = new Set<string>()
   private finishedDirty = false
@@ -229,8 +235,14 @@ export class ExecutionRecordService {
     this.onPolicyChanged = options.onPolicyChanged
     this.autoMaintenance = options.autoMaintenance !== false
     this.maintenanceIntervalMs = options.maintenanceIntervalMs ?? 60_000
+    this.deferredReconcileDelayMs = options.deferredReconcileDelayMs ?? 90_000
     this.crypto = new ExecutionRecordCrypto(this.dir, options.protection, this.now)
-    this.store = new ExecutionRecordStore({ dir: this.dir, crypto: this.crypto, now: this.now })
+    this.store = new ExecutionRecordStore({
+      dir: this.dir,
+      crypto: this.crypto,
+      now: this.now,
+      ...(options.lazyInit !== undefined ? { lazyInit: options.lazyInit } : {}),
+    })
     this.settingsStore = new ExecutionRecordSettingsStore({
       path: join(this.dir, 'settings.json'),
       ...(options.devMode !== undefined ? { devMode: options.devMode } : {}),
@@ -244,16 +256,50 @@ export class ExecutionRecordService {
         await this.store.init()
         if (this.autoMaintenance) {
           this.maintenanceTimer = setInterval(() => {
+            // 惰性启动时尚未对账，定时维护跳过，避免在启动窗口触发全量扫描。
+            if (!this.store.isReady()) return
             void this.runMaintenance().catch((error: unknown) => {
               this.lastError = `自动清理失败：${error instanceof Error ? error.message : String(error)}`
             })
           }, this.maintenanceIntervalMs)
           this.maintenanceTimer.unref?.()
-          void this.runMaintenance().catch(() => undefined)
+          if (this.store.isReady()) {
+            void this.runMaintenance().catch(() => undefined)
+          } else {
+            this.scheduleDeferredReconcile()
+          }
         }
       })()
     }
     return this.initPromise
+  }
+
+  /** 延迟补做磁盘对账与维护，避免在启动观测窗口内出现全量扫描峰值。 */
+  private scheduleDeferredReconcile(): void {
+    if (this.deferredReconcileDelayMs < 0) return
+    this.deferredReconcileTimer = setTimeout(() => {
+      this.deferredReconcileTimer = undefined
+      if (this.disposed) return
+      void this.store
+        .ensureReady()
+        .then(() => this.runMaintenance())
+        .catch(() => undefined)
+    }, this.deferredReconcileDelayMs)
+    this.deferredReconcileTimer.unref?.()
+  }
+
+  /**
+   * 查询/管理入口：先落盘当前增量，再确保惰性执行记录对账完成。
+   * 启动期不会走到这里；首次打开执行记录面板/查询时才触发一次分批磁盘校验。
+   */
+  private async prepareQuery(): Promise<void> {
+    await this.flushPending(false)
+    await this.store.ensureReady()
+  }
+
+  /** 诊断用纯数字快照（不触发惰性磁盘对账）。 */
+  diagnostics(): ReturnType<ExecutionRecordStore['diagnostics']> {
+    return this.store.diagnostics()
   }
 
   getProtectionState() {
@@ -375,8 +421,8 @@ export class ExecutionRecordService {
       this.lastError = `写入执行记录索引失败：${error instanceof Error ? error.message : String(error)}`
     }
     if (
-      persistFinished ||
-      this.store.bytesUsed() > this.settingsStore.get().maxStorageBytes
+      this.store.isReady() &&
+      (persistFinished || this.store.bytesUsed() > this.settingsStore.get().maxStorageBytes)
     ) {
       await this.enforceStorageLimitInternal().catch((error: unknown) => {
         this.lastError = `清理超出容量的执行记录失败：${error instanceof Error ? error.message : String(error)}`
@@ -477,7 +523,7 @@ export class ExecutionRecordService {
     const bytes = Buffer.byteLength(text, 'utf8')
     if (bytes > maxBytes) return { ok: false, reason: 'size_limit' }
     const maxStorage = this.settingsStore.get().maxStorageBytes
-    if (this.store.bytesUsed() + bytes > maxStorage) {
+    if (this.store.isReady() && this.store.bytesUsed() + bytes > maxStorage) {
       await this.enforceStorageLimitInternal()
     }
     if (this.store.bytesUsed() + bytes > maxStorage && !this.finishedDirty) {
@@ -823,7 +869,7 @@ export class ExecutionRecordService {
     eventOffset?: number
     eventLimit?: number
   }): Promise<ExecutionTimeline | null> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const manifest = await this.findManifest(input.sessionId, input.runId)
     if (!manifest) return null
     const allEvents = manifest.events.map((event) => ({ ...event.summary }))
@@ -865,7 +911,7 @@ export class ExecutionRecordService {
   }
 
   async getStatus(sessionId: string, runId: string): Promise<ExecutionRecordStatus> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     if (this.store.isReadOnly()) {
       return { sessionId, runId, exists: false, reason: 'store_incompatible' }
     }
@@ -988,7 +1034,7 @@ export class ExecutionRecordService {
     requestId: number
     view?: TimelineRequestView
   }): Promise<TimelineRequestDetail | null> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const manifest = await this.findManifest(input.sessionId, input.runId)
     if (!manifest) return null
     const request = manifest.requests.find((item) => item.meta.id === input.requestId)
@@ -1072,7 +1118,7 @@ export class ExecutionRecordService {
     runId: string
     eventId: string
   }): Promise<TimelineEventDetail | null> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const manifest = await this.findManifest(input.sessionId, input.runId)
     if (!manifest) return null
     const stored = manifest.events.find((event) => event.summary.id === input.eventId)
@@ -1214,7 +1260,7 @@ export class ExecutionRecordService {
     fromRequestId: number
     toRequestId: number
   }): Promise<TimelineRequestDiff> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const manifest = await this.findManifest(input.sessionId, input.runId)
     if (!manifest) throw new Error('未找到本轮执行记录')
     const before = manifest.requests.find((item) => item.meta.id === input.fromRequestId)
@@ -1245,7 +1291,7 @@ export class ExecutionRecordService {
   }
 
   async list(query: ExecutionRecordQuery = {}): Promise<ExecutionRecordListResult> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const offset = Math.max(0, Math.floor(query.offset ?? 0))
     const limit = Math.min(200, Math.max(1, Math.floor(query.limit ?? 50)))
     const entries = this.store
@@ -1283,7 +1329,7 @@ export class ExecutionRecordService {
   }
 
   async getStats(): Promise<ExecutionRecordStats> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const settings = this.settingsStore.get()
     const protection = this.crypto.probe()
     return {
@@ -1355,7 +1401,7 @@ export class ExecutionRecordService {
 
   /** 清理过期记录并执行容量上限淘汰。 */
   async runMaintenance(): Promise<MaintenanceResult> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const expired = await this.cleanupExpiredInternal()
     const evicted = await this.enforceStorageLimitInternal()
     await this.store.pruneTombstones()
@@ -1376,7 +1422,7 @@ export class ExecutionRecordService {
 
   /** 只清详细正文，保留统计信息与事件摘要。 */
   async clearBodies(): Promise<{ cleared: number; freedBytes: number }> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const before = this.store.bodyBytes()
     let cleared = 0
     const manifests = new Map<string, RunManifest>()
@@ -1453,7 +1499,7 @@ export class ExecutionRecordService {
 
   /** 清空全部执行记录（保留设置与密钥）。 */
   async clearAll(): Promise<{ removed: number }> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     for (const key of this.activeKeys) this.suppressedRuns.add(key)
     this.queue = []
     this.dirty.clear()
@@ -1465,7 +1511,7 @@ export class ExecutionRecordService {
 
   /** 删除单轮记录。 */
   async deleteRun(sessionId: string, runId: string): Promise<boolean> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const key = this.keyOf(sessionId, runId)
     if (this.activeKeys.has(key)) this.suppressedRuns.add(key)
     this.dirty.delete(key)
@@ -1476,7 +1522,7 @@ export class ExecutionRecordService {
 
   /** 会话删除联动：同步删除对应轮次记录。 */
   async removeSessions(sessionIds: string[]): Promise<number> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const ids = new Set(sessionIds)
     let removed = 0
     for (const key of this.activeKeys) {
@@ -1511,7 +1557,7 @@ export class ExecutionRecordService {
   }
 
   async removeProject(projectId: string, sessionIds: string[] = []): Promise<number> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const ids = new Set(sessionIds)
     let removed = 0
     const targets = new Map<string, { sessionId: string; runId: string }>()
@@ -1550,7 +1596,7 @@ export class ExecutionRecordService {
     runId: string,
     options: ExecutionRecordExportOptions,
   ): Promise<ExecutionRecordExportResult> {
-    await this.flushPending(false)
+    await this.prepareQuery()
     const manifest = await this.findManifest(sessionId, runId)
     if (!manifest) {
       const status = await this.getStatus(sessionId, runId)
@@ -1772,6 +1818,10 @@ export class ExecutionRecordService {
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer)
       this.maintenanceTimer = undefined
+    }
+    if (this.deferredReconcileTimer) {
+      clearTimeout(this.deferredReconcileTimer)
+      this.deferredReconcileTimer = undefined
     }
     try {
       await this.flushPending(true)

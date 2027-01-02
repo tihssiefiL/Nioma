@@ -54,6 +54,8 @@ export default defineConfig({
           'backup-task': resolve('src/runtime/backup-task.ts'),
           // P1 搜索索引 worker：独立入口，worker_threads 能直接加载，主线程不碰数据库驱动。
           'search-index-worker': resolve('src/main/services/search-index/worker.ts'),
+          // H1 最小 Node Headless 入口：不依赖 Electron，可直接用 Node 运行。
+          headless: resolve('src/headless/entry.ts'),
         },
       },
     },

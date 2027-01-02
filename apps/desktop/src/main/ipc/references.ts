@@ -1,7 +1,8 @@
-import { dialog, ipcMain } from 'electron'
 import { REFERENCE_IPC, describeError } from '@nioma/protocol'
 import type { FilePreview, ReferenceTreeEntry, SessionReference } from '@nioma/protocol'
 import { openInFileManager } from '../services/file-manager'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs, PlatformOpener } from '../core/platform'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import type { ReferenceService } from '../services/reference-service'
 import { assertSession } from './session-guard'
@@ -17,17 +18,20 @@ import { assertSession } from './session-guard'
 export function registerReferenceIpc(
   service: ReferenceService,
   store: ProjectSessionStore,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  opener: PlatformOpener,
 ): void {
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.LIST,
     (_event, sessionId: unknown): SessionReference[] => service.list(assertSession(store, sessionId)),
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.PICK,
     async (_event, sessionId: unknown): Promise<SessionReference[]> => {
       const id = assertSession(store, sessionId)
-      const result = await dialog.showOpenDialog({
+      const result = await dialogs.showOpenDialog({
         title: '引用文件或文件夹',
         buttonLabel: '引用',
         properties: ['openFile', 'openDirectory', 'multiSelections'],
@@ -37,7 +41,7 @@ export function registerReferenceIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.ADD_PATHS,
     (_event, sessionId: unknown, paths: unknown): SessionReference[] => {
       const id = assertSession(store, sessionId)
@@ -46,7 +50,7 @@ export function registerReferenceIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.REMOVE,
     (_event, sessionId: unknown, referenceId: unknown): SessionReference[] => {
       const id = assertSession(store, sessionId)
@@ -55,7 +59,7 @@ export function registerReferenceIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.TREE,
     (_event, sessionId: unknown, referenceId: unknown, subPath: unknown): ReferenceTreeEntry[] => {
       const id = assertSession(store, sessionId)
@@ -65,7 +69,7 @@ export function registerReferenceIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.PREVIEW,
     (_event, sessionId: unknown, referenceId: unknown, subPath: unknown): FilePreview => {
       const id = assertSession(store, sessionId)
@@ -75,7 +79,7 @@ export function registerReferenceIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     REFERENCE_IPC.OPEN_IN_FILE_MANAGER,
     async (
       _event,
@@ -86,7 +90,7 @@ export function registerReferenceIpc(
       const id = assertSession(store, sessionId)
       if (typeof referenceId !== 'string' || !referenceId) throw new Error('引用 ID 无效')
       const path = typeof subPath === 'string' ? subPath : ''
-      await openInFileManager(service.absolutePath(id, referenceId, path))
+      await openInFileManager(service.absolutePath(id, referenceId, path), opener)
     },
   )
 }

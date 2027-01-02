@@ -105,6 +105,7 @@ export interface RunManifest {
 export interface StoredIndexEntry extends ExecutionRecordListItem {
   blobRefs: string[]
   fileBytes: number
+  fileMtimeMs?: number
   encrypted: boolean
 }
 
@@ -129,6 +130,11 @@ export interface ExecutionRecordStoreOptions {
   dir: string
   crypto: ExecutionRecordCrypto
   now?: () => number
+  /**
+   * 惰性初始化：启动只加载轻量索引，完整磁盘校验延后到首次查询/管理操作。
+   * 缺省开启；`NIOMA_LAZY_EXECUTION_RECORDS=off` 回退为启动即全量扫描。
+   */
+  lazyInit?: boolean
 }
 
 export interface BlobPutResult {
@@ -281,7 +287,13 @@ export function collectManifestBlobs(manifest: RunManifest): string[] {
   return [...hashes]
 }
 
-function indexEntryOf(manifest: RunManifest, blobRefs: string[], fileBytes: number, encrypted: boolean): StoredIndexEntry {
+function indexEntryOf(
+  manifest: RunManifest,
+  blobRefs: string[],
+  fileBytes: number,
+  encrypted: boolean,
+  fileMtimeMs?: number,
+): StoredIndexEntry {
   return {
     sessionId: manifest.sessionId,
     runId: manifest.runId,
@@ -304,6 +316,7 @@ function indexEntryOf(manifest: RunManifest, blobRefs: string[], fileBytes: numb
     record: manifest.recordMeta,
     blobRefs,
     fileBytes,
+    ...(fileMtimeMs !== undefined ? { fileMtimeMs } : {}),
     encrypted,
   }
 }
@@ -318,11 +331,42 @@ function indexEntryOf(manifest: RunManifest, blobRefs: string[], fileBytes: numb
  *
  * 正文与元数据分离：列表与时间线加载只读索引/清单，正文按请求按需解密读取。
  */
+const RECONCILE_BATCH_SIZE = 4
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function parseStoredIndexEntry(value: unknown): StoredIndexEntry | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const entry = value as Record<string, unknown>
+  if (typeof entry.sessionId !== 'string' || !entry.sessionId) return undefined
+  if (typeof entry.runId !== 'string' || !entry.runId) return undefined
+  if (typeof entry.startedAt !== 'number' || !Number.isFinite(entry.startedAt)) return undefined
+  if (typeof entry.status !== 'string') return undefined
+  if (typeof entry.fileBytes !== 'number' || !Number.isFinite(entry.fileBytes)) return undefined
+  if (
+    entry.fileMtimeMs !== undefined &&
+    (typeof entry.fileMtimeMs !== 'number' || !Number.isFinite(entry.fileMtimeMs))
+  ) return undefined
+  if (!Array.isArray(entry.blobRefs) || !entry.blobRefs.every((hash) => typeof hash === 'string')) return undefined
+  return entry as unknown as StoredIndexEntry
+}
+
 export class ExecutionRecordStore {
   readonly dir: string
   private readonly crypto: ExecutionRecordCrypto
   private readonly now: () => number
+  private readonly lazyInit: boolean
   private initPromise: Promise<void> | null = null
+  private reconcilePromise: Promise<void> | null = null
+  /** 磁盘扫描已对账完成（启动惰性模式下初始为 false）。 */
+  private reconciled = false
+  /** 索引文件是否成功加载（用于首次对账的增量校验）。 */
+  private indexLoadedFromDisk = false
+  /** 正在扫描磁盘：此期间的写入记入 overlay，扫描结束后重新合并。 */
+  private reconciling = false
+  private reconcileOverlay = new Map<string, StoredIndexEntry | null>()
   private index = new Map<string, StoredIndexEntry>()
   private manifests = new Map<string, RunManifest>()
   private tombstones = new Map<string, Tombstone>()
@@ -336,6 +380,7 @@ export class ExecutionRecordStore {
     this.dir = options.dir
     this.crypto = options.crypto
     this.now = options.now ?? Date.now
+    this.lazyInit = options.lazyInit ?? process.env.NIOMA_LAZY_EXECUTION_RECORDS !== 'off'
   }
 
   getCrypto(): ExecutionRecordCrypto {
@@ -345,6 +390,85 @@ export class ExecutionRecordStore {
   async init(): Promise<void> {
     if (!this.initPromise) this.initPromise = this.initialize()
     return this.initPromise
+  }
+
+  /** 磁盘对账是否已经完成（惰性启动后的首次查询会自动触发一次）。 */
+  isReady(): boolean {
+    return this.reconciled || this.readOnly
+  }
+
+  /**
+   * 惰性模式下由首次查询/删除/维护触发一次分批磁盘对账；可重复调用，只会执行一次。
+   * 已就绪、只读降级或正在对账时复用同一流程。
+   */
+  async ensureReady(): Promise<void> {
+    await this.init()
+    if (this.reconciled || this.readOnly) return
+    if (!this.reconcilePromise) {
+      this.reconcilePromise = (async () => {
+        if (await this.validateIndexAgainstDisk()) {
+          this.reconciled = true
+          return
+        }
+        await this.reconcileFromDisk()
+      })().finally(() => {
+        this.reconcilePromise = null
+      })
+    }
+    await this.reconcilePromise
+  }
+
+  /**
+   * 增量校验：磁盘清单文件集合、大小与 mtime 是否全部与已加载索引一致。
+   * 全部一致可跳过整份读取/解密；任何缺失、新增、变更或旧索引缺 mtime 都回退完整对账。
+   */
+  private async validateIndexAgainstDisk(): Promise<boolean> {
+    if (!this.indexLoadedFromDisk) return false
+    const runsRoot = join(this.dir, 'runs')
+    let sessionDirs: Array<{ name: string; isDirectory(): boolean }>
+    try {
+      sessionDirs = await readdir(runsRoot, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    const expected = new Map<string, StoredIndexEntry>()
+    for (const entry of this.index.values()) {
+      // 上次未正常结束的 running 记录必须在首次查询时执行恢复改写，不能走快速校验。
+      if (entry.status === 'running') return false
+      expected.set(`${safeSegment(entry.sessionId)}/${safeSegment(entry.runId)}.json`, entry)
+    }
+    const tasks: Array<{ fullPath: string; entry: StoredIndexEntry }> = []
+    for (const sessionDir of sessionDirs) {
+      if (!sessionDir.isDirectory()) continue
+      let files: string[]
+      try {
+        files = (await readdir(join(runsRoot, sessionDir.name))).filter((name) => name.endsWith('.json'))
+      } catch {
+        return false
+      }
+      for (const file of files) {
+        const entry = expected.get(`${sessionDir.name}/${file}`)
+        if (!entry || entry.fileMtimeMs === undefined) return false
+        tasks.push({ fullPath: join(runsRoot, sessionDir.name, file), entry })
+      }
+    }
+    if (tasks.length !== expected.size) return false
+    // 批量并发 stat，避免 2000 条记录逐个串行等待 I/O。
+    const BATCH = 32
+    for (let i = 0; i < tasks.length; i += BATCH) {
+      const ok = await Promise.all(
+        tasks.slice(i, i + BATCH).map(async ({ fullPath, entry }) => {
+          try {
+            const info = await stat(fullPath)
+            return info.size === entry.fileBytes && info.mtimeMs === entry.fileMtimeMs
+          } catch {
+            return false
+          }
+        }),
+      )
+      if (ok.some((value) => !value)) return false
+    }
+    return true
   }
 
   private runPath(sessionId: string, runId: string): string {
@@ -383,7 +507,41 @@ export class ExecutionRecordStore {
     await this.loadMeta()
     await this.loadTombstones()
     await this.loadBlobsMeta()
-    await this.reconcileFromDisk()
+    if (this.readOnly) {
+      this.reconciled = true
+      return
+    }
+    if (!this.lazyInit) {
+      await this.reconcileFromDisk()
+      return
+    }
+    await this.loadIndex()
+  }
+
+  /** 惰性启动只读取轻量 index.json；版本不匹配或结构异常时留空，待首次对账重建。 */
+  private async loadIndex(): Promise<void> {
+    this.indexLoadedFromDisk = false
+    if (!existsSync(this.indexFile)) return
+    try {
+      const raw = JSON.parse(await readFile(this.indexFile, 'utf8')) as {
+        schemaVersion?: unknown
+        items?: unknown
+      }
+      if (raw.schemaVersion !== EXECUTION_RECORD_SCHEMA_VERSION) return
+      if (typeof raw.items !== 'object' || raw.items === null || Array.isArray(raw.items)) return
+      const entries = Object.entries(raw.items as Record<string, unknown>)
+      const loaded = new Map<string, StoredIndexEntry>()
+      for (const [key, value] of entries) {
+        const entry = parseStoredIndexEntry(value)
+        if (!entry || this.keyOf(entry.sessionId, entry.runId) !== key) return
+        loaded.set(key, entry)
+      }
+      this.index = loaded
+      this.indexLoadedFromDisk = true
+    } catch (error) {
+      this.lastError = `读取执行记录索引失败：${toErrorText(error)}`
+      this.index.clear()
+    }
   }
 
   private async loadMeta(): Promise<void> {
@@ -472,137 +630,185 @@ export class ExecutionRecordStore {
     }
   }
 
-  private async reconcileFromDisk(): Promise<void> {
-    if (this.readOnly) return
-    const found = new Map<string, { entry: StoredIndexEntry; manifest: RunManifest; encrypted: boolean; fileBytes: number }>()
-    const runsRoot = join(this.dir, 'runs')
-    // 遍历 runs/<session>/*.json；目录层级固定两层，避免递归误读其它文件。
-    let sessionDirs: string[] = []
+  private async reconcileFile(
+    task: { fullPath: string; sessionDir: string; file: string },
+    found: Map<string, StoredIndexEntry>,
+  ): Promise<void> {
+    const { fullPath, sessionDir, file } = task
     try {
-      sessionDirs = (await readdir(runsRoot, { withFileTypes: true }))
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-    } catch {
-      sessionDirs = []
-    }
-    for (const sessionDir of sessionDirs) {
-      let files: string[] = []
-      try {
-        files = (await readdir(join(runsRoot, sessionDir))).filter((name) => name.endsWith('.json'))
-      } catch {
-        files = []
+      const buffer = await readFile(fullPath)
+      let fileBytes = buffer.length
+      const parsed = JSON.parse(buffer.toString('utf8')) as Partial<StoredEnvelope>
+      let manifestRaw: unknown
+      let encrypted = false
+      if (parsed && typeof parsed.v === 'number' && typeof parsed.encrypted === 'boolean') {
+        encrypted = parsed.encrypted
+        if (encrypted) {
+          if (typeof parsed.data !== 'string') throw new Error('密文清单缺少内容')
+          const compressed = await this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
+          const json = await brotliDecompressAsync(compressed)
+          manifestRaw = JSON.parse(json.toString('utf8'))
+        } else {
+          manifestRaw = parsed.data
+        }
+      } else {
+        // 无信封的早期数据按明文旧版处理。
+        manifestRaw = parsed
       }
-      for (const file of files) {
-        const fullPath = join(runsRoot, sessionDir, file)
+      const manifest = migrateLegacyManifest(manifestRaw)
+      if (!manifest) throw new Error('清单结构无法识别或版本过新')
+      const key = this.keyOf(manifest.sessionId, manifest.runId)
+      // 异常退出恢复：仍在运行中的记录改为失败并标明恢复点。
+      if (manifest.status === 'running') {
+        const at = Math.max(manifest.updatedAt, this.now())
+        const recoveredEvent: StoredEventRecord = {
+          summary: {
+            id: `evt-${manifest.runId.slice(0, 8)}-recovered`,
+            kind: 'error',
+            label: '异常退出恢复',
+            startedAt: at,
+            endedAt: at,
+            durationMs: 0,
+            status: 'error',
+            summary: '应用异常退出，已恢复到最近保存点',
+            hasDetail: false,
+          },
+        }
+        // 避免重复 id。
+        if (!manifest.events.some((event) => event.summary.id === recoveredEvent.summary.id)) {
+          manifest.events.push(recoveredEvent)
+        }
+        manifest.status = 'failed'
+        manifest.finishedAt = at
+        manifest.recovered = true
+        manifest.summary = {
+          ...manifest.summary,
+          status: 'failed',
+          finishedAt: at,
+          totalDurationMs: Math.max(0, at - manifest.startedAt),
+        }
+        manifest.recordMeta = { ...manifest.recordMeta, recovered: true }
+        manifest.updatedAt = at
+        const rewritten = await this.writeManifestEnvelope(manifest)
+        await writeFile(fullPath, rewritten.buffer)
+        fileBytes = rewritten.buffer.length
+      } else {
+        manifest.updatedAt = Math.max(manifest.updatedAt, 0)
+      }
+      const blobRefs = collectManifestBlobs(manifest)
+      const info = await stat(fullPath)
+      const entry = indexEntryOf(manifest, blobRefs, info.size, encrypted, info.mtimeMs)
+      found.set(key, entry)
+    } catch (error) {
+      // 系统保护暂时不可用/密钥锁定时保留文件原样，不误当损坏删除。
+      if (error instanceof ProtectionUnavailableError) {
+        this.lastError = '系统安全存储暂不可用，部分执行记录正文暂时无法读取'
+        return
+      }
+      // 损坏清单不拖垮启动：移到 corrupt/ 并留下缺失原因。
+      this.lastError = `发现损坏的执行记录清单：${toErrorText(error)}`
+      try {
+        await mkdir(join(this.dir, 'corrupt'), { recursive: true })
+        await rename(fullPath, join(this.dir, 'corrupt', `${file}.${Date.now()}.bad`))
+      } catch {
+        // ignore
+      }
+      const parts = file.replace(/\.json$/, '').split('-')
+      this.tombstones.set(tombstoneKey(`unknown:${sessionDir}`, parts.join('-')), {
+        reason: error instanceof ProtectedDataError ? 'protected_locked' : 'corrupt',
+        at: this.now(),
+      })
+    }
+  }
+
+  private async reconcileFromDisk(): Promise<void> {
+    this.reconciling = true
+    this.reconcileOverlay.clear()
+    try {
+      // 只保留索引项，不暂存完整清单，降低扫描期峰值。
+      const found = new Map<string, StoredIndexEntry>()
+      const runsRoot = join(this.dir, 'runs')
+      // 遍历 runs/<session>/*.json；目录层级固定两层，避免递归误读其它文件。
+      let sessionDirs: string[] = []
+      try {
+        sessionDirs = (await readdir(runsRoot, { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+      } catch {
+        sessionDirs = []
+      }
+      const tasks: Array<{ fullPath: string; sessionDir: string; file: string }> = []
+      for (const sessionDir of sessionDirs) {
+        let files: string[] = []
         try {
-          const buffer = await readFile(fullPath)
-          const fileBytes = buffer.length
-          const parsed = JSON.parse(buffer.toString('utf8')) as Partial<StoredEnvelope>
-          let manifestRaw: unknown
-          let encrypted = false
-          if (parsed && typeof parsed.v === 'number' && typeof parsed.encrypted === 'boolean') {
-            encrypted = parsed.encrypted
-            if (encrypted) {
-              if (typeof parsed.data !== 'string') throw new Error('密文清单缺少内容')
-              const compressed = await this.crypto.decrypt(Buffer.from(parsed.data, 'base64'))
-              const json = await brotliDecompressAsync(compressed)
-              manifestRaw = JSON.parse(json.toString('utf8'))
-            } else {
-              manifestRaw = parsed.data
-            }
-          } else {
-            // 无信封的早期数据按明文旧版处理。
-            manifestRaw = parsed
-          }
-          const manifest = migrateLegacyManifest(manifestRaw)
-          if (!manifest) throw new Error('清单结构无法识别或版本过新')
-          const key = this.keyOf(manifest.sessionId, manifest.runId)
-          // 异常退出恢复：仍在运行中的记录改为失败并标明恢复点。
-          if (manifest.status === 'running') {
-            const at = Math.max(manifest.updatedAt, this.now())
-            const recoveredEvent: StoredEventRecord = {
-              summary: {
-                id: `evt-${manifest.runId.slice(0, 8)}-recovered`,
-                kind: 'error',
-                label: '异常退出恢复',
-                startedAt: at,
-                endedAt: at,
-                durationMs: 0,
-                status: 'error',
-                summary: '应用异常退出，已恢复到最近保存点',
-                hasDetail: false,
-              },
-            }
-            // 避免重复 id。
-            if (!manifest.events.some((event) => event.summary.id === recoveredEvent.summary.id)) {
-              manifest.events.push(recoveredEvent)
-            }
-            manifest.status = 'failed'
-            manifest.finishedAt = at
-            manifest.recovered = true
-            manifest.summary = {
-              ...manifest.summary,
-              status: 'failed',
-              finishedAt: at,
-              totalDurationMs: Math.max(0, at - manifest.startedAt),
-            }
-            manifest.recordMeta = { ...manifest.recordMeta, recovered: true }
-            manifest.updatedAt = at
-            const rewritten = await this.writeManifestEnvelope(manifest)
-            await writeFile(fullPath, rewritten.buffer)
-          } else {
-            manifest.updatedAt = Math.max(manifest.updatedAt, 0)
-          }
-          const blobRefs = collectManifestBlobs(manifest)
-          const entry = indexEntryOf(manifest, blobRefs, fileBytes, encrypted)
-          found.set(key, { entry, manifest, encrypted, fileBytes })
-        } catch (error) {
-          // 系统保护暂时不可用/密钥锁定时保留文件原样，不误当损坏删除。
-          if (error instanceof ProtectionUnavailableError) {
-            this.lastError = '系统安全存储暂不可用，部分执行记录正文暂时无法读取'
-            continue
-          }
-          // 损坏清单不拖垮启动：移到 corrupt/ 并留下缺失原因。
-          this.lastError = `发现损坏的执行记录清单：${toErrorText(error)}`
+          files = (await readdir(join(runsRoot, sessionDir))).filter((name) => name.endsWith('.json'))
+        } catch {
+          files = []
+        }
+        for (const file of files) {
+          tasks.push({ fullPath: join(runsRoot, sessionDir, file), sessionDir, file })
+        }
+        // 每列完一个会话目录让出事件循环，避免大量同步操作占满主线程。
+        await yieldToEventLoop()
+      }
+      // 按批限制并发（2–4）并在批间让出事件循环，避免一次性读取/解密重叠。
+      for (let i = 0; i < tasks.length; i += RECONCILE_BATCH_SIZE) {
+        const batch = tasks.slice(i, i + RECONCILE_BATCH_SIZE)
+        await Promise.all(batch.map((task) => this.reconcileFile(task, found)))
+        await yieldToEventLoop()
+      }
+
+      // 扫描期间并发写入/删除的条目通过 overlay 保留最新内存态。
+      const nextIndex = new Map(found)
+      for (const [key, entry] of this.reconcileOverlay) {
+        if (entry) nextIndex.set(key, entry)
+        else nextIndex.delete(key)
+      }
+      this.index = nextIndex
+      this.blobRefs.clear()
+      for (const entry of this.index.values()) {
+        for (const hash of entry.blobRefs) {
+          this.blobRefs.set(hash, (this.blobRefs.get(hash) ?? 0) + 1)
+        }
+      }
+      // 清理没有任何清单引用的孤儿 Blob（仅在全量对账结束后执行）。
+      for (const hash of [...this.blobMeta.keys()]) {
+        if ((this.blobRefs.get(hash) ?? 0) <= 0) {
           try {
-            await mkdir(join(this.dir, 'corrupt'), { recursive: true })
-            await rename(fullPath, join(this.dir, 'corrupt', `${file}.${Date.now()}.bad`))
+            await rm(this.blobPath(hash), { force: true })
           } catch {
             // ignore
           }
-          const parts = file.replace(/\.json$/, '').split('-')
-          this.tombstones.set(tombstoneKey(`unknown:${sessionDir}`, parts.join('-')), {
-            reason: error instanceof ProtectedDataError ? 'protected_locked' : 'corrupt',
-            at: this.now(),
-          })
+          this.blobMeta.delete(hash)
         }
       }
+      // 迁移后的清单/索引回写。
+      await this.persistIndex()
+      await this.persistTombstones()
+      this.reconciled = true
+    } finally {
+      this.reconciling = false
+      this.reconcileOverlay.clear()
     }
+  }
 
-    // 同时读取旧版 index.json 里的 tombstone/缺失元数据；以磁盘清单为准重建。
-    this.index.clear()
-    this.manifests.clear()
-    this.blobRefs.clear()
-    for (const [key, item] of found) {
-      this.index.set(key, item.entry)
-      for (const hash of item.entry.blobRefs) {
-        this.blobRefs.set(hash, (this.blobRefs.get(hash) ?? 0) + 1)
-      }
+  /** 诊断用纯数字快照（不触发磁盘扫描/解密）。 */
+  diagnostics(): {
+    indexedRecords: number
+    cachedManifests: number
+    blobs: number
+    blobBytes: number
+    reconciled: boolean
+  } {
+    let blobBytes = 0
+    for (const meta of this.blobMeta.values()) blobBytes += meta.storedBytes
+    return {
+      indexedRecords: this.index.size,
+      cachedManifests: this.manifests.size,
+      blobs: this.blobMeta.size,
+      blobBytes,
+      reconciled: this.reconciled || this.readOnly,
     }
-    // 清理没有任何清单引用的孤儿 Blob（可能是上次异常退出遗留）。
-    for (const hash of [...this.blobMeta.keys()]) {
-      if ((this.blobRefs.get(hash) ?? 0) <= 0) {
-        try {
-          await rm(this.blobPath(hash), { force: true })
-        } catch {
-          // ignore
-        }
-        this.blobMeta.delete(hash)
-      }
-    }
-    // 迁移后的清单/索引回写。
-    await this.persistIndex()
-    await this.persistTombstones()
   }
 
   /** 只读降级状态。 */
@@ -705,8 +911,10 @@ export class ExecutionRecordStore {
     await writeFile(tempPath, buffer)
     await rename(tempPath, path)
     this.manifests.set(key, toWrite)
-    const entry = indexEntryOf(toWrite, [...newRefs], buffer.length, encrypted)
+    const info = await stat(path)
+    const entry = indexEntryOf(toWrite, [...newRefs], info.size, encrypted, info.mtimeMs)
     this.index.set(key, entry)
+    if (this.reconciling) this.reconcileOverlay.set(key, entry)
     // 引用计数变化：旧引用移除、新引用增加；归零后删除 Blob 文件。
     for (const hash of oldRefs) {
       if (!newRefs.has(hash)) this.releaseBlobRef(hash)
@@ -726,6 +934,8 @@ export class ExecutionRecordStore {
     const next = (this.blobRefs.get(hash) ?? 0) - 1
     if (next <= 0) {
       this.blobRefs.delete(hash)
+      // 尚未完成磁盘对账时引用集合不完整，不能按内存计数删除 Blob；留给对账统一清理。
+      if (!this.reconciled) return
       this.blobMeta.delete(hash)
       void rm(this.blobPath(hash), { force: true }).catch(() => undefined)
     } else {
@@ -793,7 +1003,7 @@ export class ExecutionRecordStore {
     runId: string,
     reason: TimelineOmissionReason,
   ): Promise<boolean> {
-    await this.init()
+    await this.ensureReady()
     const key = this.keyOf(sessionId, runId)
     const entry = this.index.get(key)
     const cached = this.manifests.get(key)
@@ -817,6 +1027,7 @@ export class ExecutionRecordStore {
       removed = true
     }
     if (removed) {
+      if (this.reconciling) this.reconcileOverlay.set(key, null)
       this.tombstones.set(key, { reason, at: this.now() })
       await this.persistIndex()
       await this.persistTombstones()
@@ -860,6 +1071,7 @@ export class ExecutionRecordStore {
 
   /** 清理所有 Blob（保留元数据清单，随后由服务重写清单以移除引用）。 */
   async dropUnreferencedBlobs(): Promise<void> {
+    if (!this.isReady()) return
     for (const hash of [...this.blobMeta.keys()]) {
       if ((this.blobRefs.get(hash) ?? 0) <= 0) {
         await rm(this.blobPath(hash), { force: true }).catch(() => undefined)
@@ -870,6 +1082,7 @@ export class ExecutionRecordStore {
 
   /** 清除指定清单的全部 Blob 引用（用于「清除正文」）。 */
   async clearAllBlobRefs(): Promise<void> {
+    await this.ensureReady()
     const hashes = [...this.blobMeta.keys()]
     this.blobRefs.clear()
     this.blobMeta.clear()
@@ -880,7 +1093,7 @@ export class ExecutionRecordStore {
 
   /** 删除所有执行记录（保留设置与密钥但清理记录目录）。 */
   async clearAllRecords(): Promise<number> {
-    await this.init()
+    await this.ensureReady()
     const count = this.index.size
     const keys = [...this.index.keys()]
     for (const key of keys) {
@@ -939,6 +1152,7 @@ export class ExecutionRecordStore {
   }
 
   async pruneOrphanBlobs(): Promise<void> {
+    if (!this.isReady()) return
     for (const hash of [...this.blobMeta.keys()]) {
       if ((this.blobRefs.get(hash) ?? 0) <= 0) {
         await rm(this.blobPath(hash), { force: true }).catch(() => undefined)

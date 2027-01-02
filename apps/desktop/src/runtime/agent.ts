@@ -1,4 +1,5 @@
 import { startHangLog, tracePhase } from '../main/services/hang-log'
+import { attachRuntimeBootstrap, type RuntimeProcessLike, type RuntimeSideChannel } from './transport'
 import { loadPi } from '../main/services/pi-loader'
 import { generalScriptTools } from '../main/services/general-script'
 import {
@@ -343,11 +344,6 @@ function verifyStrictEvalRetrySettings(
   }))
 }
 
-interface BootstrapMessage {
-  type: 'bootstrap'
-  bootId: string
-}
-
 interface ActiveRun {
   steer?: (text: string) => Promise<void>
   verification?: AbortController
@@ -429,7 +425,7 @@ function parseEncryptedAttachmentPath(path: string): { sessionId: string; attach
   return { sessionId, attachmentId }
 }
 
-let port: Electron.MessagePortMain | null = null
+let port: RuntimeSideChannel | null = null
 const timelineStore = new ExecutionTimelineStore({
   onDelta: (delta) => emitExecutionRecord(delta),
 })
@@ -3287,6 +3283,48 @@ function handleRequest(request: RuntimeRequest): void {
       break
     }
 
+    case 'releaseSession': {
+      const { sessionId } = request.payload
+      // 删会话不能顺手杀掉正在运行的轮次或压缩；主进程保证非运行态才调用，这里再防御一次。
+      if (hasRunForSession(sessionId) || compacting.has(sessionId)) {
+        fail(request, 'RUN_IN_PROGRESS', describeError('RUN_IN_PROGRESS'))
+        break
+      }
+      const shell = shells.get(sessionId)
+      if (shell) {
+        shell.dispose()
+        shells.delete(sessionId)
+      }
+      const registry = registries.get(sessionId)
+      registries.delete(sessionId)
+      const cancelledJobs = backgroundJobs.cancelSession(sessionId)
+      if (registry) {
+        void registry
+          .shutdownAll()
+          .catch(() => undefined)
+          .finally(() => {
+            respond(
+              createRuntimeResponse(request.id, true, {
+                released: true,
+                shell: Boolean(shell),
+                processes: true,
+                cancelledJobs,
+              }),
+            )
+          })
+      } else {
+        respond(
+          createRuntimeResponse(request.id, true, {
+            released: true,
+            shell: Boolean(shell),
+            processes: false,
+            cancelledJobs,
+          }),
+        )
+      }
+      break
+    }
+
     case 'shutdown': {
       // 后台作业的进程组也要收干净：它们不属于任何一轮，不能靠 run 结束回收。
       backgroundJobs.cancelAll()
@@ -3305,20 +3343,12 @@ function handleRequest(request: RuntimeRequest): void {
   }
 }
 
-process.parentPort.on('message', (event: Electron.MessageEvent) => {
-  const data = event.data as BootstrapMessage | undefined
-  if (data?.type !== 'bootstrap') return
-
-  const nextPort = event.ports[0]
-  if (!nextPort) return
-
+const attached = attachRuntimeBootstrap(process as unknown as RuntimeProcessLike, (nextPort) => {
   port = nextPort
-  nextPort.on('message', (messageEvent: Electron.MessageEvent) => {
-    const value: unknown = messageEvent.data
+  nextPort.onMessage((value) => {
     if (isRuntimeRequest(value)) handleRequest(value)
     else if (isRuntimeResponse(value)) handleHostResponse(value)
   })
-  nextPort.start()
 
   nextPort.postMessage({
     kind: 'event',
@@ -3326,6 +3356,7 @@ process.parentPort.on('message', (event: Electron.MessageEvent) => {
     runId: 'runtime',
   })
 })
+if (!attached) console.error('[AgentRuntime] no runtime transport available')
 // 独立 Node 宿主（child_process.fork）异常退出（如被 SIGKILL）时 IPC 通道断开：
 // 运行时立即退出，避免成为孤儿进程继续占用内存与模型连接。
 if (typeof process.on === 'function' && typeof process.send === 'function') {

@@ -1,11 +1,13 @@
-import { ipcMain } from 'electron'
 import { MEMORY_IPC } from '@nioma/protocol'
 import type { MemoryInput, MemoryItem, MemorySource } from '@nioma/protocol'
 import type { MemoryStore } from '../services/memory-store'
+import type { CoreIpcRouter } from '../core/ipc-router'
 import { containsSensitiveSecret } from '../services/memory-infer'
 import { isVisibleToPanel, panelMemories, type MemoryViewer } from '../services/memory-scope'
 
 export interface MemoryIpcOptions {
+  /** 传输无关路由（Electron/Headless 注入）。 */
+  router: CoreIpcRouter
   /**
    * 主进程按会话记录解析可信身份（项目绑定只认会话里保存的 projectId）。
    * 渲染进程传来的 projectId 只是它自己的声明，不作为授权依据。
@@ -29,7 +31,8 @@ function validateId(value: unknown): string {
  * - 不带 sessionId（设置页的全局管理）：用户主动管理自己的记忆，可看到并修改、
  *   删除任意条目，但新建只能写全局，且不能把条目移到别的项目。
  */
-export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions = {}): void {
+export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions): void {
+  const router = options.router
   const resolveViewer = (sessionId: unknown): MemoryViewer | undefined => {
     if (typeof sessionId !== 'string' || !sessionId) return undefined
     return options.resolveViewer?.(sessionId) ?? { sessionId }
@@ -37,23 +40,23 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
 
   const notify = (): void => options.onChanged?.()
 
-  ipcMain.handle(MEMORY_IPC.STATUS, (): { enabled: boolean } => ({ enabled: store.isEnabled() }))
+  router.handle(MEMORY_IPC.STATUS, (): { enabled: boolean } => ({ enabled: store.isEnabled() }))
 
-  ipcMain.handle(MEMORY_IPC.SET_ENABLED, (_event, enabled: unknown): { enabled: boolean } => {
+  router.handle(MEMORY_IPC.SET_ENABLED, (_event, enabled: unknown): { enabled: boolean } => {
     if (typeof enabled !== 'boolean') throw new Error('启用状态无效')
     store.setEnabled(enabled)
     notify()
     return { enabled: store.isEnabled() }
   })
 
-  ipcMain.handle(MEMORY_IPC.LIST, (_event, sessionId?: unknown): MemoryItem[] => {
+  router.handle(MEMORY_IPC.LIST, (_event, sessionId?: unknown): MemoryItem[] => {
     const viewer = resolveViewer(sessionId)
     // 设置页的长期记忆管理：用户主动管理自身记忆时看到全部条目。
     if (!viewer) return store.all()
     return panelMemories(store.all(), viewer)
   })
 
-  ipcMain.handle(MEMORY_IPC.ADD, (_event, input: unknown): MemoryItem => {
+  router.handle(MEMORY_IPC.ADD, (_event, input: unknown): MemoryItem => {
     if (typeof input !== 'object' || input === null) throw new Error('记忆参数无效')
     const payload = input as MemoryInput
     const text = typeof payload.text === 'string' ? payload.text.trim() : ''
@@ -88,7 +91,7 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
     return item
   })
 
-  ipcMain.handle(
+  router.handle(
     MEMORY_IPC.UPDATE,
     (_event, id: unknown, patch: unknown, sessionId?: unknown): MemoryItem => {
       const itemId = validateId(id)
@@ -155,7 +158,7 @@ export function registerMemoryIpc(store: MemoryStore, options: MemoryIpcOptions 
     },
   )
 
-  ipcMain.handle(MEMORY_IPC.REMOVE, (_event, id: unknown, sessionId?: unknown): void => {
+  router.handle(MEMORY_IPC.REMOVE, (_event, id: unknown, sessionId?: unknown): void => {
     const itemId = validateId(id)
     const item = store.all().find((entry) => entry.id === itemId)
     if (!item) return

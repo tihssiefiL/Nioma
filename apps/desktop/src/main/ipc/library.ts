@@ -1,4 +1,3 @@
-import { ipcMain } from 'electron'
 import { describeError, isLibraryEntryKind, isLibraryScopeKind } from '@nioma/protocol'
 import type {
   LibraryEntry,
@@ -14,6 +13,7 @@ import type {
 } from '@nioma/protocol'
 import { LIBRARY_IPC } from '@nioma/protocol'
 import type { LibraryService } from '../services/library-service'
+import type { CoreIpcRouter } from '../core/ipc-router'
 
 type ScopeInput = LibraryScopeRef & { projectId?: string }
 
@@ -55,13 +55,14 @@ type LibraryBroadcast = (payload: { projectId?: string }) => void
 
 export function registerLibraryIpc(
   service: LibraryService,
+  router: CoreIpcRouter,
   broadcast: LibraryBroadcast = () => {},
 ): void {
   const changed = (projectId?: string): void => {
     broadcast(projectId ? { projectId } : {})
   }
 
-  ipcMain.handle(LIBRARY_IPC.LIST, (_event, raw: unknown): LibraryEntrySummary[] => {
+  router.handle(LIBRARY_IPC.LIST, (_event, raw: unknown): LibraryEntrySummary[] => {
     const input = assertObject(raw, '列表参数无效')
     const scope = assertScope(input)
     const kind = input.kind === undefined ? undefined : assertKind(input.kind)
@@ -74,7 +75,7 @@ export function registerLibraryIpc(
     })
   })
 
-  ipcMain.handle(LIBRARY_IPC.GET, (_event, raw: unknown): LibraryEntry => {
+  router.handle(LIBRARY_IPC.GET, (_event, raw: unknown): LibraryEntry => {
     const input = assertObject(raw, '读取参数无效')
     const scope = assertScope(input)
     return service.get({
@@ -85,14 +86,14 @@ export function registerLibraryIpc(
     })
   })
 
-  ipcMain.handle(LIBRARY_IPC.SAVE, (_event, raw: unknown): LibraryEntry => {
+  router.handle(LIBRARY_IPC.SAVE, (_event, raw: unknown): LibraryEntry => {
     const input = assertSaveInput(raw)
     const entry = service.save(input)
     changed(entry.projectId)
     return entry
   })
 
-  ipcMain.handle(LIBRARY_IPC.REMOVE, (_event, raw: unknown): void => {
+  router.handle(LIBRARY_IPC.REMOVE, (_event, raw: unknown): void => {
     const input = assertObject(raw, '删除参数无效')
     const scope = assertScope(input)
     service.remove({
@@ -104,7 +105,7 @@ export function registerLibraryIpc(
     changed(scope.projectId)
   })
 
-  ipcMain.handle(LIBRARY_IPC.RESTORE, (_event, raw: unknown): LibraryEntry => {
+  router.handle(LIBRARY_IPC.RESTORE, (_event, raw: unknown): LibraryEntry => {
     const input = assertObject(raw, '恢复参数无效')
     if (typeof input.projectId !== 'string' || !input.projectId) {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))
@@ -117,7 +118,7 @@ export function registerLibraryIpc(
     return entry
   })
 
-  ipcMain.handle(LIBRARY_IPC.SET_PINNED, (_event, raw: unknown): void => {
+  router.handle(LIBRARY_IPC.SET_PINNED, (_event, raw: unknown): void => {
     const input = assertObject(raw, '置顶参数无效')
     const scope = assertScope(input)
     service.setPinned({
@@ -130,7 +131,7 @@ export function registerLibraryIpc(
     changed(scope.projectId)
   })
 
-  ipcMain.handle(LIBRARY_IPC.SET_DONE, (_event, raw: unknown): LibraryEntry => {
+  router.handle(LIBRARY_IPC.SET_DONE, (_event, raw: unknown): LibraryEntry => {
     const input = assertObject(raw, '完成状态参数无效')
     if (typeof input.projectId !== 'string' || !input.projectId) {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))
@@ -144,7 +145,7 @@ export function registerLibraryIpc(
     return entry
   })
 
-  ipcMain.handle(LIBRARY_IPC.REORDER, (_event, raw: unknown): void => {
+  router.handle(LIBRARY_IPC.REORDER, (_event, raw: unknown): void => {
     const input = assertObject(raw, '排序参数无效')
     if (typeof input.projectId !== 'string' || !input.projectId) {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))
@@ -156,7 +157,7 @@ export function registerLibraryIpc(
     changed(input.projectId)
   })
 
-  ipcMain.handle(LIBRARY_IPC.PREVIEW_ASSET, (_event, raw: unknown): LibraryPreviewResult => {
+  router.handle(LIBRARY_IPC.PREVIEW_ASSET, (_event, raw: unknown): LibraryPreviewResult => {
     const input = assertObject(raw, '预览参数无效')
     const scope = assertScope(input)
     return service.previewAsset({
@@ -168,7 +169,7 @@ export function registerLibraryIpc(
     } as LibraryPreviewInput)
   })
 
-  ipcMain.handle(LIBRARY_IPC.MATERIALIZE, (_event, raw: unknown): LibraryMaterializeResult => {
+  router.handle(LIBRARY_IPC.MATERIALIZE, (_event, raw: unknown): LibraryMaterializeResult => {
     const input = assertObject(raw, '插入参数无效')
     const scope = assertScope(input)
     if (typeof input.sessionId !== 'string' || !input.sessionId) {
@@ -191,7 +192,7 @@ export function registerLibraryIpc(
     } satisfies LibraryMaterializeInput)
   })
 
-  ipcMain.handle(LIBRARY_IPC.START_RUN, (_event, raw: unknown): TaskRun => {
+  router.handle(LIBRARY_IPC.START_RUN, (_event, raw: unknown): TaskRun => {
     const input = assertObject(raw, '启动参数无效')
     if (typeof input.projectId !== 'string' || !input.projectId) {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))
@@ -203,7 +204,7 @@ export function registerLibraryIpc(
     })
   })
 
-  ipcMain.handle(LIBRARY_IPC.FINISH_RUN, (_event, raw: unknown): TaskRun => {
+  router.handle(LIBRARY_IPC.FINISH_RUN, (_event, raw: unknown): TaskRun => {
     const input = assertObject(raw, '执行记录参数无效')
     if (typeof input.projectId !== 'string' || !input.projectId) {
       throw new Error(describeError('LIBRARY_SCOPE_MISMATCH'))

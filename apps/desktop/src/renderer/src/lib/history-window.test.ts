@@ -13,10 +13,10 @@ import {
 import { MessageHeightCache } from './message-height-cache'
 
 describe('history-window 有界窗口', () => {
-  it('3000 条消息首次打开只挂载最近 80 条', () => {
+  it('3000 条消息首次打开只挂载最近 HISTORY_MAX_MOUNTED 条', () => {
     const total = 3000
     const range = tailWindow(total)
-    expect(range).toEqual({ start: 2920, end: 3000 })
+    expect(range).toEqual({ start: total - HISTORY_MAX_MOUNTED, end: total })
     expect(range.end - range.start).toBe(HISTORY_MAX_MOUNTED)
     expect(clampWindow(99999, total)).toEqual(range)
   })
@@ -50,12 +50,12 @@ describe('history-window 有界窗口', () => {
   })
 
   it('窗口内小幅滚动不触发滑窗（避免每帧重建 DOM）', () => {
-    const range = { start: 100, end: 180 }
-    expect(slideWindowForAnchor(range, 140, 3000)).toBeNull()
+    const range = { start: 100, end: 130 }
+    expect(slideWindowForAnchor(range, 115, 3000)).toBeNull()
   })
 
   it('向上滚动越过窗口顶部时把窗口移上去；消息数量少时全量挂载', () => {
-    const range = { start: 1000, end: 1080 }
+    const range = { start: 1000, end: 1040 }
     const next = slideWindowForAnchor(range, 990, 3000)
     expect(next).not.toBeNull()
     expect(next!.start).toBeLessThanOrEqual(990)
@@ -120,9 +120,9 @@ describe('长会话浏览场景（窗口状态机）', () => {
     return { mountedPeak: peak, finalMounted: range.end - range.start }
   }
 
-  it('V1/V2/V3 1000/3000/10000 条首次打开挂载上限都是 80', () => {
+  it('V1/V2/V3 1000/3000/10000 条首次打开挂载上限都是 HISTORY_MAX_MOUNTED', () => {
     for (const total of [1000, 3000, 10000]) {
-      expect(browse(total, []).mountedPeak).toBe(80)
+      expect(browse(total, []).mountedPeak).toBe(HISTORY_MAX_MOUNTED)
     }
   })
 
@@ -130,15 +130,15 @@ describe('长会话浏览场景（窗口状态机）', () => {
     const total = 3000
     const indices = Array.from({ length: 3000 }, (_, i) => String(i))
     const result = browse(total, [...indices, ...indices.reverse(), ...indices])
-    expect(result.mountedPeak).toBeLessThanOrEqual(80)
-    expect(result.finalMounted).toBeLessThanOrEqual(80)
+    expect(result.mountedPeak).toBeLessThanOrEqual(HISTORY_MAX_MOUNTED)
+    expect(result.finalMounted).toBeLessThanOrEqual(HISTORY_MAX_MOUNTED)
   })
 
   it('V8 切换多个长会话 100 次：每个会话独立窗口，不跨会话叠加', () => {
     const sessions = [1000, 3000, 10000, 500]
     for (let i = 0; i < 100; i += 1) {
       const total = sessions[i % sessions.length]!
-      expect(browse(total, []).mountedPeak).toBe(Math.min(80, total))
+      expect(browse(total, []).mountedPeak).toBe(Math.min(HISTORY_MAX_MOUNTED, total))
     }
   })
 })
@@ -155,7 +155,7 @@ describe('planScrollRestore 恢复策略（V16/旧数据兼容）', () => {
       anchor: { messageId: 'm10', offset: 0, nearBottom: true, layoutVersion: 'v2', scrollTop: 1000 },
     })
     expect(near).toMatchObject({ mode: 'bottom', method: 'near-bottom' })
-    expect(near.window).toEqual({ start: 220, end: 300 })
+    expect(near.window).toEqual({ start: 260, end: 300 })
   })
 
   it('锚点存在时挂载锚点附近窗口并按相对偏移恢复', () => {
@@ -169,7 +169,7 @@ describe('planScrollRestore 恢复策略（V16/旧数据兼容）', () => {
     expect(plan.messageId).toBe('m150')
     expect(plan.window.start).toBeLessThanOrEqual(150)
     expect(plan.window.end).toBeGreaterThan(150)
-    expect(plan.window.end - plan.window.start).toBeLessThanOrEqual(80)
+    expect(plan.window.end - plan.window.start).toBeLessThanOrEqual(HISTORY_MAX_MOUNTED)
   })
 
   it('布局版本变化时仍按锚点恢复但标记 anchor-layout-changed', () => {
@@ -189,7 +189,7 @@ describe('planScrollRestore 恢复策略（V16/旧数据兼容）', () => {
     expect(plan.mode).toBe('anchor')
     expect(plan.method).toBe('legacy-pixel-fallback')
     expect(plan.messageId).toBe('m120')
-    expect(plan.window.end - plan.window.start).toBeLessThanOrEqual(80)
+    expect(plan.window.end - plan.window.start).toBeLessThanOrEqual(HISTORY_MAX_MOUNTED)
   })
 
   it('V16 锚点消息被删除且无旧像素：明确回退到底部最新消息', () => {
@@ -198,7 +198,7 @@ describe('planScrollRestore 恢复策略（V16/旧数据兼容）', () => {
       anchor: { messageId: 'deleted', offset: 0, nearBottom: false, layoutVersion: 'v2', scrollTop: 0 },
     })
     expect(plan).toMatchObject({ mode: 'bottom', method: 'missing-anchor-bottom-fallback' })
-    expect(plan.window).toEqual({ start: 220, end: 300 })
+    expect(plan.window).toEqual({ start: 260, end: 300 })
   })
 
   it('空会话恢复到底部空窗口', () => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import * as pi from '@earendil-works/pi-coding-agent'
 import * as Type from 'typebox'
 import type { DelegationOutcome } from '@nioma/protocol'
+import { evaluateChildDelivery } from './delegation-delivery'
 import { createDelegationTools } from './granted-delegation'
 
 function outcome(overrides: Partial<DelegationOutcome> = {}): DelegationOutcome {
@@ -228,4 +229,36 @@ describe('createDelegationTools', () => {
     expect(text).not.toContain('中有 （')
     expect(text).toContain('请如实汇总，不要报告全部完成')
   })
+})
+
+it.each([
+  { tools: ['read', 'bash'], output: '审计发现', error: false },
+  { tools: ['write'], output: '修改失败', error: true },
+  { tools: ['read'], output: '', error: true },
+])('部分交付保留报告和风险提示，写入失败及空输出仍报错 $tools $output', async ({ tools, output, error }) => {
+  const evidence = {
+    verification: 'not-run' as const, toolFailureCount: tools.length, unresolvedFailures: tools.length,
+    unresolvedTools: tools, unresolvedDetails: ['路径越界'],
+  }
+  const delivery = evaluateChildDelivery({
+    role: 'general', runStatus: 'done', settledStatus: 'failed', outcome: evidence,
+    output, changes: [], projectRoot: '/project', truncated: false,
+  })
+  const results = [
+    outcome({ status: 'failed', output, outcome: evidence, delivery }),
+    outcome({ childSessionId: 'child-2', status: 'timeout', output: '' }),
+  ]
+  const tool = createDelegationTools(pi, Type, { delegate: async () => results })
+    .find((item) => item.name === 'delegate_agents')!
+  const result = await tool.execute(
+    'call', { tasks: [{ task: 'a' }, { task: 'b' }] } as never, undefined, undefined, undefined as never,
+  )
+  expect(Boolean(result.isError)).toBe(error)
+  if (!error) {
+    const text = (result.content as Array<{ text: string }>)[0]!.text
+    expect(text).toContain('1 个超时')
+    expect(text).toContain('交付 部分完成')
+    expect(text).toContain('不要报告全部完成')
+    expect(text).toContain('审计发现')
+  }
 })

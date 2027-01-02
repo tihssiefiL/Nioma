@@ -1,5 +1,4 @@
 import { basename } from 'node:path'
-import { BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   describeError,
   GRANT_IPC,
@@ -8,6 +7,8 @@ import {
 } from '@nioma/protocol'
 import type { SessionDirGrantService } from '../services/session-dir-grants'
 import { toReal } from '../services/workspace'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 /** 原生选择器选过的目录：10 分钟内可作为授权答复的候选根。 */
 const PICK_TTL_MS = 10 * 60_000
@@ -25,7 +26,7 @@ function assertSessionId(value: unknown): string {
  * 且答复里的目录必须是已登记项目或刚通过原生选择器选过的目录——伪造的路径
  * 会被过滤掉，不会变成有效授权。
  */
-export function registerGrantIpc(grants: SessionDirGrantService): void {
+export function registerGrantIpc(grants: SessionDirGrantService, router: CoreIpcRouter, dialogs: PlatformDialogs): void {
   const picked = new Map<string, number>()
 
   const rememberPicked = (root: string): void => {
@@ -36,16 +37,16 @@ export function registerGrantIpc(grants: SessionDirGrantService): void {
     picked.set(root, now + PICK_TTL_MS)
   }
 
-  ipcMain.handle(GRANT_IPC.LIST, (_event, sessionId: unknown) => {
+  router.handle(GRANT_IPC.LIST, (_event, sessionId: unknown) => {
     return grants.list(assertSessionId(sessionId))
   })
 
-  ipcMain.handle(GRANT_IPC.PENDING, (_event, sessionId: unknown) => {
+  router.handle(GRANT_IPC.PENDING, (_event, sessionId: unknown) => {
     return grants.pendingFor(assertSessionId(sessionId))
   })
 
   // 授权前预览（B1.1）：按最新项目登记表给出每个候选目录的实际权限，不创建授权。
-  ipcMain.handle(
+  router.handle(
     GRANT_IPC.PREVIEW,
     (_event, roots: unknown, mode: unknown, confirmUnregisteredGit: unknown) => {
       const list = Array.isArray(roots)
@@ -59,23 +60,17 @@ export function registerGrantIpc(grants: SessionDirGrantService): void {
     },
   )
 
-  ipcMain.handle(GRANT_IPC.REVOKE, (_event, sessionId: unknown, id: unknown): boolean => {
+  router.handle(GRANT_IPC.REVOKE, (_event, sessionId: unknown, id: unknown): boolean => {
     const sid = assertSessionId(sessionId)
     if (typeof id !== 'string' || !id) throw new Error('授权 ID 无效')
     return grants.revoke(sid, id)
   })
 
-  ipcMain.handle(GRANT_IPC.PICK, async (): Promise<DirectoryGrantPickResult> => {
-    const window = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-    const result = window
-      ? await dialog.showOpenDialog(window, {
-          title: '选择要临时授权的目录',
-          properties: ['openDirectory', 'multiSelections'],
-        })
-      : await dialog.showOpenDialog({
-          title: '选择要临时授权的目录',
-          properties: ['openDirectory', 'multiSelections'],
-        })
+  router.handle(GRANT_IPC.PICK, async (): Promise<DirectoryGrantPickResult> => {
+    const result = await dialogs.showOpenDialog({
+      title: '选择要临时授权的目录',
+      properties: ['openDirectory', 'multiSelections'],
+    })
     if (result.canceled) return { roots: [] }
     const roots: DirectoryGrantPickResult['roots'] = []
     for (const filePath of result.filePaths) {
@@ -90,7 +85,7 @@ export function registerGrantIpc(grants: SessionDirGrantService): void {
     return { roots }
   })
 
-  ipcMain.handle(GRANT_IPC.RESPOND, (_event, id: unknown, answer: unknown): boolean => {
+  router.handle(GRANT_IPC.RESPOND, (_event, id: unknown, answer: unknown): boolean => {
     if (typeof id !== 'string' || !id) throw new Error('授权请求 ID 无效')
     if (typeof answer !== 'object' || answer === null) {
       throw new Error(describeError('GRANT_INVALID', '答复格式无效'))

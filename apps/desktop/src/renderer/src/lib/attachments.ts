@@ -19,29 +19,39 @@ export function wechatDropHint(path: string, project = false): string | undefine
     : '无法读取微信临时文件。可在微信中复制图片，粘贴到输入框，或另存后再拖入。'
 }
 
-/** FileReader works in the sandboxed renderer and never exposes a source path. */
-export function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => {
-      const path = window.nioma.files.getPathForFile(file)
-      reject(new Error(wechatDropHint(path) ?? `读取文件失败：${file.name}`))
-    }
-    reader.onload = () => {
-      const result = reader.result
-      if (typeof result !== 'string') {
-        reject(new Error(`读取文件失败：${file.name}`))
-        return
-      }
-      const separator = result.indexOf(',')
-      if (separator < 0) {
-        reject(new Error(`文件数据无效：${file.name}`))
-        return
-      }
-      resolve(result.slice(separator + 1))
-    }
-    reader.readAsDataURL(file)
-  })
+const BASE64_CHUNK_BYTES = 3 * 8192
+
+/**
+ * 分块把字节编码为 base64：每块长度是 3 的倍数，拼接后与一次性编码等价。
+ * 避免 readAsDataURL 先构造整份 data URL 再截取 base64 的双份大字符串峰值。
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.length === 0) return ''
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]!)
+  return btoa(binary)
+}
+
+export function encodeBytesAsBase64Chunked(bytes: Uint8Array): string {
+  if (bytes.length <= BASE64_CHUNK_BYTES) return bytesToBase64(bytes)
+  const parts: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_BYTES) {
+    const end = Math.min(offset + BASE64_CHUNK_BYTES, bytes.length)
+    parts.push(bytesToBase64(bytes.subarray(offset, end)))
+  }
+  return parts.join('')
+}
+
+/** 在沙箱渲染层读取文件字节为 base64，不暴露源路径。 */
+export async function readFileAsBase64(file: File): Promise<string> {
+  let buffer: ArrayBuffer
+  try {
+    buffer = await file.arrayBuffer()
+  } catch {
+    const path = window.nioma.files?.getPathForFile?.(file)
+    throw new Error(wechatDropHint(path) ?? `读取文件失败：${file.name}`)
+  }
+  return encodeBytesAsBase64Chunked(new Uint8Array(buffer))
 }
 
 export function formatFileSize(bytes: number): string {

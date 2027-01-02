@@ -450,6 +450,22 @@ describe.skipIf(!hasGit)('GitService', () => {
     expect(untracked.additions).toBe(2)
   })
 
+  it('truncates large untracked files at the byte limit and keeps UTF-8 intact', async () => {
+    const dir = initRepo()
+    const service = new GitService()
+    writeFileSync(join(dir, 'huge.log'), 'line\n'.repeat(100_000) + '中文结尾')
+    const diff = await service.diff(dir, 'huge.log', false)
+    expect(diff.truncated).toBe(true)
+    expect(diff.binary).toBe(false)
+    expect(diff.patch).toContain('文件过大')
+    expect(diff.patch.length).toBeLessThan(350_000)
+    expect(diff.patch.includes('\uFFFD')).toBe(false)
+
+    writeFileSync(join(dir, 'huge.bin'), Buffer.concat([Buffer.from([0, 1, 2]), Buffer.alloc(1024 * 1024, 1)]))
+    const binary = await service.diff(dir, 'huge.bin', false)
+    expect(binary).toMatchObject({ binary: true, truncated: false })
+  })
+
   it('diffs the staged version separately from the worktree', async () => {
     const dir = initRepo()
     writeFileSync(join(dir, 'app.txt'), 'one\nstaged\n')

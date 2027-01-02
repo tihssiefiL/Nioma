@@ -171,6 +171,15 @@ export function ResourceMonitor() {
       </Button>)}</div>
       <div className="resource-row muted"><span>采样于 {time(point.ts,true)} · 已运行 {Math.floor(data.uptime / 3600)} 小时 {Math.floor(data.uptime / 60) % 60} 分钟</span>
         <span>点击上方图例切换曲线</span></div>
+      {point.mainMemory && <div className="resource-row muted"><span>
+        主进程内存归因（含 worker/原生模块，不叠加到总计）：JS Heap {fmt('memory', point.mainMemory.heapUsed)} / {fmt('memory', point.mainMemory.heapTotal)} · External {fmt('memory', point.mainMemory.external)} · ArrayBuffers {fmt('memory', point.mainMemory.arrayBuffers)}
+      </span></div>}
+      {point.processes && point.processes.length > 0 && <details className="resource-processes">
+        <summary className="muted">进程明细（{point.processes.length} 个，仅类型/分组与数值）</summary>
+        <ul>{point.processes.map(p => <li key={p.pid} className="muted">
+          {p.type} · {p.group} · PID {p.pid} · {fmt('memory', p.memory)} · CPU {fmt('cpu', p.cpu)}
+        </li>)}</ul>
+      </details>}
       {(['memory','cpu'] as const).map(metric => <Chart key={metric + range} metric={metric} visible={visible}
         points={data.points} markers={data.markers} from={point.ts - chartSpan} span={chartSpan}/>)}
       <div className="resource-row muted"><span>虚线标记启动、任务起止和窗口事件</span>

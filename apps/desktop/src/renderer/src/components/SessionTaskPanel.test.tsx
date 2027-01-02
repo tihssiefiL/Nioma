@@ -133,3 +133,14 @@ describe('SessionTaskPanel', () => {
     await waitFor(() => expect(container.querySelector('.task-progress')).toBeNull())
   })
 })
+
+it('运行结束后迟到的旧列表不能重新显示已完成的进度', async () => {
+  const bridge = installBridge([item({ status: 'completed' })])
+  let resolve!: (items: SessionTaskItem[]) => void
+  bridge.list.mockImplementationOnce(() => new Promise((done) => { resolve = done }))
+  const view = render(<SessionTaskPanel sessionId="s1" busy />)
+  await act(async () => view.rerender(<SessionTaskPanel sessionId="s1" />))
+  expect(bridge.list).toHaveBeenCalledTimes(2)
+  await act(async () => resolve([item()]))
+  expect(view.container.querySelector('.task-progress')).toBeNull()
+})

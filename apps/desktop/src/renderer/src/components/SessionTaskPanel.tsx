@@ -30,7 +30,9 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
   const sessionRef = useRef<string | null>(sessionId)
   sessionRef.current = sessionId
 
+  const refreshVersion = useRef(0)
   const refresh = useCallback(async (): Promise<void> => {
+    const version = ++refreshVersion.current
     const id = sessionRef.current
     if (!id) {
       setItems([])
@@ -39,9 +41,9 @@ export function SessionTaskPanel({ sessionId, busy = false }: SessionTaskPanelPr
     try {
       const list = await window.nioma.session.tasks.list(id)
       // 拉取期间用户可能已经切走，别把上一个会话的步骤写进当前视图。
-      if (sessionRef.current === id) setItems(list)
+      if (sessionRef.current === id && version === refreshVersion.current) setItems(list)
     } catch {
-      if (sessionRef.current === id) setItems([])
+      if (sessionRef.current === id && version === refreshVersion.current) setItems([])
     }
   }, [])
 

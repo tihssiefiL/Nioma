@@ -136,7 +136,12 @@ export interface ProjectSessionStorePersistence {
 }
 
 export class ProjectSessionStore {
-  private data: StoreShape
+  private _data!: StoreShape
+  /** 会话/项目索引与排序缓存：随 data 替换统一重建，避免重复 O(n) 查找与排序。 */
+  private sessionIndex = new Map<string, SessionRecord>()
+  private projectIndex = new Map<string, ProjectRecord>()
+  private sessionsByProject = new Map<string, SessionRecord[]>()
+  private sortedSessionsCache: SessionRecord[] | null = null
   private readonly storePath: string
   /** 上一次成功写入的副本；损坏时可据此恢复。 */
   private readonly backupPath: string
@@ -165,6 +170,30 @@ export class ProjectSessionStore {
     this.persistence = options.persistence
     this.installationId = options.installationId
     this.data = this.load()
+  }
+
+  private get data(): StoreShape {
+    return this._data
+  }
+
+  private set data(value: StoreShape) {
+    this._data = value
+    this.rebuildIndexes()
+  }
+
+  private rebuildIndexes(): void {
+    const sessionIndex = new Map<string, SessionRecord>()
+    const sessionsByProject = new Map<string, SessionRecord[]>()
+    for (const session of this._data.sessions) {
+      sessionIndex.set(session.id, session)
+      const list = sessionsByProject.get(session.projectId)
+      if (list) list.push(session)
+      else sessionsByProject.set(session.projectId, [session])
+    }
+    this.sessionIndex = sessionIndex
+    this.sessionsByProject = sessionsByProject
+    this.projectIndex = new Map(this._data.projects.map((project) => [project.id, project]))
+    this.sortedSessionsCache = null
   }
 
   /** 索引是否处于只读（不可写）状态；缺失/不可用/不支持/损坏都拒绝写入。 */
@@ -332,29 +361,36 @@ export class ProjectSessionStore {
   }
 
   listSessions(projectId: string): SessionRecord[] {
-    return this.data.sessions.filter((session) => session.projectId === projectId)
+    // 返回副本：调用方修改结果数组不得污染内部索引。
+    return [...(this.sessionsByProject.get(projectId) ?? [])]
   }
 
   /** 旧版 MCP 复用会话未记活动时间。启动时按实际开跑时间补齐，随下次保存落盘。 */
   restoreWorkerActivity(tasks: readonly { id: string; sessionId?: string; startedAt?: number }[]): void {
     const byTask = new Map(tasks.map(task => [task.id, task]))
-    this.data.sessions = this.data.sessions.map(session => {
+    const sessions = this.data.sessions.map(session => {
       const task = session.workerTaskId && byTask.get(session.workerTaskId)
       if (!task || task.sessionId !== session.id || !task.startedAt || task.startedAt <= session.updatedAt) {
         return session
       }
       return { ...session, updatedAt: task.startedAt }
     })
+    // 通过 setter 更新，确保索引与排序缓存失效（不落盘，随下次保存写入）。
+    this.data = { ...this.data, sessions }
   }
 
   /** All sessions across projects, most recently updated first. */
   listAllSessions(): SessionRecord[] {
-    // Reverse first so equal timestamps (same-ms creation) keep newest-first.
-    return [...this.data.sessions].reverse().sort((a, b) => b.updatedAt - a.updatedAt)
+    if (!this.sortedSessionsCache) {
+      // Reverse first so equal timestamps (same-ms creation) keep newest-first.
+      this.sortedSessionsCache = [...this.data.sessions].reverse().sort((a, b) => b.updatedAt - a.updatedAt)
+    }
+    // 返回副本：调用方排序/裁剪结果数组不能破坏缓存顺序或内部数据。
+    return this.sortedSessionsCache.slice()
   }
 
   getProject(id: string): ProjectRecord | undefined {
-    return this.data.projects.find((project) => project.id === id)
+    return this.projectIndex.get(id)
   }
 
   isLegacyMigrated(): boolean {
@@ -370,7 +406,7 @@ export class ProjectSessionStore {
   }
 
   getSession(id: string): SessionRecord | undefined {
-    return this.data.sessions.find((session) => session.id === id)
+    return this.sessionIndex.get(id)
   }
 
   /**

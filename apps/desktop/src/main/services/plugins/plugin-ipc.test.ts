@@ -7,30 +7,12 @@ import { PLUGIN_IPC } from '@nioma/protocol'
 import { MemorySecretStore } from '../../storage/secret-store'
 import { PluginManager } from './plugin-manager'
 
-type Handler = (event: unknown, ...args: unknown[]) => unknown
-
-const { handlers, saveDialog, openDialog } = vi.hoisted(() => ({
-  handlers: new Map<string, Handler>(),
-  saveDialog: vi.fn(),
-  openDialog: vi.fn(),
-}))
-
-vi.mock('electron', () => ({
-  ipcMain: {
-    handle: (channel: string, listener: Handler) => {
-      handlers.set(channel, listener)
-    },
-  },
-  dialog: {
-    showSaveDialog: saveDialog,
-    showOpenDialog: openDialog,
-  },
-  app: {
-    getPath: (name: string) => (name === 'documents' ? '/documents' : '/tmp'),
-  },
-}))
-
+import { createMemoryIpcRouter, type MemoryIpcRouter } from '../../core/ipc-router'
 import { registerPluginIpc } from '../../ipc/plugin'
+
+const saveDialog = vi.fn()
+const openDialog = vi.fn()
+let activeRouter: MemoryIpcRouter
 
 let root: string | null = null
 
@@ -44,15 +26,18 @@ function setupManager(): { manager: PluginManager; pluginsDir: string } {
     appVersion: '1.0.0',
     now: () => 1000,
   })
-  handlers.clear()
-  registerPluginIpc(manager)
+  activeRouter = createMemoryIpcRouter()
+  registerPluginIpc(
+    manager,
+    activeRouter,
+    { showOpenDialog: openDialog, showSaveDialog: saveDialog },
+    '/documents',
+  )
   return { manager, pluginsDir }
 }
 
 function call(channel: string, ...args: unknown[]): unknown {
-  const handler = handlers.get(channel)
-  if (!handler) throw new Error(`missing handler: ${channel}`)
-  return handler(null, ...args)
+  return activeRouter.invoke(channel, ...args)
 }
 
 function makeSource(name = 'ipc-plugin'): string {
@@ -84,7 +69,6 @@ function makeSource(name = 'ipc-plugin'): string {
 beforeEach(() => {
   saveDialog.mockReset()
   openDialog.mockReset()
-  handlers.clear()
   root = null
 })
 
@@ -96,7 +80,7 @@ afterEach(() => {
 describe('registerPluginIpc', () => {
   it('registers every PLUGIN_IPC channel', () => {
     setupManager()
-    expect(new Set(handlers.keys())).toEqual(new Set(Object.values(PLUGIN_IPC)))
+    expect(new Set(activeRouter.channels())).toEqual(new Set(Object.values(PLUGIN_IPC)))
   })
 
   it('round-trips list, preview, install, get, config, project overrides and uninstall', async () => {

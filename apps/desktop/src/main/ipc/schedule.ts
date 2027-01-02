@@ -1,5 +1,4 @@
 import { realpathSync } from 'node:fs'
-import { BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   SCHEDULE_IPC,
   SCHEDULE_PUSH,
@@ -10,6 +9,8 @@ import {
 import type { Scheduler } from '../services/scheduler'
 import type { ScheduleStore } from '../services/schedule-store'
 import { describeError } from '@nioma/protocol'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 function assertId(id: unknown): string {
   if (typeof id !== 'string' || !id) throw new Error('定时任务 ID 无效')
@@ -17,19 +18,27 @@ function assertId(id: unknown): string {
 }
 
 /** 列表或记录变化时通知所有窗口：定时触发不经过渲染层，靠推送刷新。 */
-export function broadcastSchedules(): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(SCHEDULE_PUSH.CHANGED)
-  }
+export function broadcastSchedules(router: CoreIpcRouter): void {
+  router.broadcast(SCHEDULE_PUSH.CHANGED, undefined)
+}
+
+function senderIdOf(event: unknown): number {
+  const id = (event as { sender?: { id?: unknown } } | null)?.sender?.id
+  return typeof id === 'number' ? id : 0
 }
 
 export function registerScheduleIpc(
   store: ScheduleStore,
   scheduler: Scheduler,
-  broadcast: () => void = broadcastSchedules,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  broadcast: () => void = () => broadcastSchedules(router),
   /** 项目工作区是否已在当前安装重新绑定/授权（缺省不做额外拦截）。 */
   isProjectAuthorized?: (projectId: string) => boolean,
 ): void {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
   function assertScheduleProjectAuthorized(input: { mode?: string; projectId?: string }, current?: Schedule) {
     const mode = input.mode ?? current?.mode ?? 'agent'
     const projectId = input.projectId ?? current?.projectId ?? ''
@@ -42,14 +51,14 @@ export function registerScheduleIpc(
   }
   // 原生选择器只授权这次配置的回复导出，不能通过渲染层直接提交任意路径。
   const picked = new Map<number, string>()
-  ipcMain.handle(SCHEDULE_IPC.PICK_DIRECTORY, async ({ sender }) => {
-    const result = await dialog.showOpenDialog({
+  handle(SCHEDULE_IPC.PICK_DIRECTORY, async (event) => {
+    const result = await dialogs.showOpenDialog({
       title: '允许定时任务在此目录保存 Markdown 回复', buttonLabel: '选择并授权',
       properties: ['openDirectory', 'createDirectory'],
     })
     if (result.canceled || !result.filePaths[0]) return null
     const root = realpathSync(result.filePaths[0])
-    picked.set(sender.id, root)
+    picked.set(senderIdOf(event), root)
     return root
   })
   function authorize(sender: number, input: Partial<ScheduleInput>, current?: Schedule) {
@@ -57,37 +66,37 @@ export function registerScheduleIpc(
       if (picked.get(sender) !== input.directory) throw new Error('请重新选择并授权保存目录')
     }
   }
-  ipcMain.handle(SCHEDULE_IPC.LIST, (): Schedule[] => store.list())
+  handle(SCHEDULE_IPC.LIST, (): Schedule[] => store.list())
 
-  ipcMain.handle(SCHEDULE_IPC.CREATE, ({ sender }, input: unknown): Schedule => {
+  handle(SCHEDULE_IPC.CREATE, (event, input: unknown): Schedule => {
     const fields = asInput(input)
-    authorize(sender.id, fields)
+    authorize(senderIdOf(event), fields)
     assertScheduleProjectAuthorized(fields)
     const created = store.create(fields)
-    picked.delete(sender.id)
+    picked.delete(senderIdOf(event))
     broadcast()
     return created
   })
 
-  ipcMain.handle(SCHEDULE_IPC.UPDATE, ({ sender }, id: unknown, patch: unknown): Schedule => {
+  handle(SCHEDULE_IPC.UPDATE, (event, id: unknown, patch: unknown): Schedule => {
     const fields = asPatch(patch)
     const current = store.get(assertId(id))
-    authorize(sender.id, fields, current)
+    authorize(senderIdOf(event), fields, current)
     if (fields.enabled === true) {
       assertScheduleProjectAuthorized(fields, current)
     }
     const updated = store.update(assertId(id), fields)
-    if (fields.output) picked.delete(sender.id)
+    if (fields.output) picked.delete(senderIdOf(event))
     broadcast()
     return updated
   })
 
-  ipcMain.handle(SCHEDULE_IPC.REMOVE, (_event, id: unknown): void => {
+  handle(SCHEDULE_IPC.REMOVE, (_event, id: unknown): void => {
     store.remove(assertId(id))
     broadcast()
   })
 
-  ipcMain.handle(
+  handle(
     SCHEDULE_IPC.RUN_NOW,
     async (_event, id: unknown): Promise<ScheduleRunNowResult> => {
       const target = assertId(id)

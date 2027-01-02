@@ -218,3 +218,21 @@ it('limits task center summaries to the selected sessions and excludes output', 
   expect(jobs.list('last')[0]?.status).toBe('running')
   jobs.cancelAll()
 })
+
+it('cancelSession 只取消目标会话的运行中作业，不影响其他会话', () => {
+  const { jobs, tick } = setup()
+  const first = deferredRun()
+  const second = deferredRun()
+  const other = deferredRun()
+  jobs.start({ id: 'a', sessionId: 's1', command: 'a', run: first.run })
+  jobs.start({ id: 'b', sessionId: 's1', command: 'b', run: second.run })
+  jobs.start({ id: 'c', sessionId: 's2', command: 'c', run: other.run })
+  tick(1)
+  expect(jobs.cancelSession('s1')).toBe(2)
+  expect(jobs.get('a')?.status).toBe('cancelled')
+  expect(jobs.get('b')?.status).toBe('cancelled')
+  expect(jobs.get('c')?.status).toBe('running')
+  // 重复调用不会再次计入已结束作业。
+  expect(jobs.cancelSession('s1')).toBe(0)
+  jobs.cancelAll()
+})

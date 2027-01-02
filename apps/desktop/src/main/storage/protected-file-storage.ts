@@ -173,6 +173,8 @@ export interface ProtectedFileStorage {
   writeText(rel: string, text: string): void
   writeJson(rel: string, value: unknown): void
   appendText(rel: string, text: string): void
+  /** 刷出批量缓冲的文本追加（仅加密存储启用批量缓冲时需要；默认实现无缓冲）。 */
+  flushTextAppends?(): void
   delete(rel: string): void
   list(prefix?: string): string[]
   verify(rel: string): boolean
@@ -384,6 +386,11 @@ class EncryptedFileStorage implements ProtectedFileStorage {
   private readonly now: () => number
   private readonly store: EncryptedStore
   private readonly writeContext: TransactionWriteContext | null
+  /** O6 保守缓冲：仅当显式配置正数时才批量合并 appendText；默认 0 保持每次立即落盘。 */
+  private readonly appendBatchMs: number
+  private readonly pendingAppends = new Map<string, string>()
+  private appendFlushTimer: ReturnType<typeof setTimeout> | null = null
+  private static readonly APPEND_BATCH_BYTES = 64 * 1024
 
   constructor(options: EncryptedOptions) {
     this.rootDir = resolve(options.rootDir)
@@ -392,6 +399,9 @@ class EncryptedFileStorage implements ProtectedFileStorage {
     this.provider = options.provider
     this.now = options.now ?? Date.now
     this.writeContext = options.writeContext ?? null
+    const rawBatch = process.env.NIOMA_PROTECTED_TEXT_BATCH_MS
+    const parsedBatch = rawBatch === undefined || rawBatch.trim() === '' ? 0 : Number(rawBatch)
+    this.appendBatchMs = Number.isFinite(parsedBatch) && parsedBatch > 0 ? Math.floor(parsedBatch) : 0
     this.store = new EncryptedStore({
       dir: this.dir,
       provider: this.provider,
@@ -478,11 +488,13 @@ class EncryptedFileStorage implements ProtectedFileStorage {
 
   exists(rel: string): boolean {
     this.assertStateReadable()
+    this.flushAppendFor(rel)
     return existsSync(this.path(rel))
   }
 
   stat(rel: string): { size: number } | null {
     this.assertStateReadable()
+    this.flushAppendFor(rel)
     const target = this.path(rel)
     if (!existsSync(target)) return null
     try {
@@ -520,6 +532,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
   readOrNull(rel: string): Buffer | null {
     this.assertStateReadable()
     const safe = assertSafeRelative(rel)
+    this.flushAppendFor(safe)
     if (!existsSync(this.path(safe))) return null
     return this.read(safe)
   }
@@ -555,6 +568,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
   write(rel: string, data: Buffer): void {
     this.assertStateWritable()
     const safe = assertSafeRelative(rel)
+    this.flushAppendFor(safe)
     this.verifyExistingDocument(safe)
     const key = this.key()
     try {
@@ -586,13 +600,73 @@ class EncryptedFileStorage implements ProtectedFileStorage {
   appendText(rel: string, text: string): void {
     this.assertStateWritable()
     const safe = assertSafeRelative(rel)
+    if (this.appendBatchMs <= 0) {
+      this.appendTextNow(safe, text)
+      return
+    }
+    const combined = (this.pendingAppends.get(safe) ?? '') + text
+    if (Buffer.byteLength(combined, 'utf8') >= EncryptedFileStorage.APPEND_BATCH_BYTES) {
+      this.pendingAppends.delete(safe)
+      this.appendTextNow(safe, combined)
+      this.scheduleAppendFlush()
+      return
+    }
+    this.pendingAppends.set(safe, combined)
+    this.scheduleAppendFlush()
+  }
+
+  /** 立即执行一次整份追加（仍写完整密文信封，不改变加密格式/强度）。 */
+  private appendTextNow(safe: string, text: string): void {
     const existing = this.readTextOrNull(safe) ?? ''
     this.writeText(safe, existing + text)
+  }
+
+  private scheduleAppendFlush(): void {
+    if (this.appendFlushTimer !== null || this.pendingAppends.size === 0) return
+    this.appendFlushTimer = setTimeout(() => {
+      this.appendFlushTimer = null
+      try {
+        this.flushTextAppends()
+      } catch {
+        // 定时刷出失败不能抛出未捕获异常；原同步路径由调用方自行 catch。
+      }
+    }, this.appendBatchMs)
+    this.appendFlushTimer.unref?.()
+  }
+
+  /** 刷出所有已缓冲的文本追加（进程退出/读取同一文件前调用）。 */
+  flushTextAppends(): void {
+    if (this.appendFlushTimer !== null) {
+      clearTimeout(this.appendFlushTimer)
+      this.appendFlushTimer = null
+    }
+    if (this.pendingAppends.size === 0) return
+    const entries = [...this.pendingAppends]
+    this.pendingAppends.clear()
+    for (const [safe, text] of entries) {
+      try {
+        this.appendTextNow(safe, text)
+      } catch (error) {
+        // 失败的缓冲内容不能静默丢失：重新放回队列，等下次刷出或显式 flush。
+        this.pendingAppends.set(safe, text + (this.pendingAppends.get(safe) ?? ''))
+        throw error
+      }
+    }
+  }
+
+  private flushAppendFor(rel: string): void {
+    if (this.pendingAppends.size === 0) return
+    const safe = assertSafeRelative(rel)
+    const buffered = this.pendingAppends.get(safe)
+    if (buffered === undefined) return
+    this.pendingAppends.delete(safe)
+    this.appendTextNow(safe, buffered)
   }
 
   delete(rel: string): void {
     this.assertStateWritable()
     const safe = assertSafeRelative(rel)
+    this.flushAppendFor(safe)
     const target = this.path(safe)
     if (!existsSync(target)) return
     try {
@@ -606,6 +680,7 @@ class EncryptedFileStorage implements ProtectedFileStorage {
 
   list(prefix = ''): string[] {
     this.assertStateReadable()
+    this.flushTextAppends()
     if (!existsSync(this.dir)) return []
     const result: string[] = []
     const walk = (dir: string): void => {

@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { describeError } from '@nioma/protocol'
+import { DELEGATION_DEFAULT_TIMEOUT_MS, describeError } from '@nioma/protocol'
 import { extractText } from './tool-events'
 import { recoveryHintText } from './tool-recovery'
 
@@ -305,9 +305,7 @@ function appendContent(
  *
  * Budgets must sit above the deadlines the tool itself enforces, otherwise the
  * outer wrapper would cut a legitimate wait short: `ask_user` owns a 600s
- * answer window, `delegate_agents` a 600s whole-batch deadline, so both need
- * headroom. `bash` gets the longest budget because builds and test suites are
- * the reason a caller waits at all.
+ * answer window. Delegation needs time for both host cancellation and RPC cleanup.
  */
 export const DEFAULT_TOOL_TIMEOUT_MS = 120_000
 
@@ -326,8 +324,8 @@ const TOOL_TIMEOUT_MS: Record<string, number> = {
   // InteractionBroker 独占方案截止时间，含排队冻结和取消。
   propose_plan: 0,
   ask_user: 660_000,
-  delegate_agent: 660_000,
-  delegate_agents: 660_000,
+  delegate_agent: DELEGATION_DEFAULT_TIMEOUT_MS + 120_000,
+  delegate_agents: DELEGATION_DEFAULT_TIMEOUT_MS + 120_000,
   web_fetch: 60_000,
   web_search: 90_000,
 }

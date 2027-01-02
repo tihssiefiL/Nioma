@@ -1,4 +1,3 @@
-import { ipcMain, shell } from 'electron'
 import { SKILL_IPC } from '@nioma/protocol'
 import type {
   SkillDetail,
@@ -12,10 +11,17 @@ import type { SkillStore } from '../services/skill-store'
 import { installSkillImport, parseSkillImport } from '../services/skill-import'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import { isWorkspacePending, workspaceRootOf } from '../services/workspace-authorization'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformOpener } from '../core/platform'
 
-export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStore): void {
+export function registerSkillIpc(
+  store: SkillStore,
+  projects: ProjectSessionStore,
+  router: CoreIpcRouter,
+  opener: PlatformOpener,
+): void {
   // 库管理页：用户 + 内置 + 所有项目的遗留技能（过渡期只读展示，供一键迁库）。
-  ipcMain.handle(SKILL_IPC.LIST, (): SkillInfo[] => {
+  router.handle(SKILL_IPC.LIST, (): SkillInfo[] => {
     // 待重新绑定的项目不扫描原工作区技能目录（不自动读取原工作区文件）。
     const roots = projects
       .listProjects()
@@ -24,12 +30,12 @@ export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStor
     return store.withProjects(roots).listInfo()
   })
 
-  ipcMain.handle(SKILL_IPC.IMPORT_PARSE, (_event, path: unknown): SkillImportPreview => {
+  router.handle(SKILL_IPC.IMPORT_PARSE, (_event, path: unknown): SkillImportPreview => {
     if (typeof path !== 'string' || !path) throw new Error('文件路径无效')
     return parseSkillImport(path, store)
   })
 
-  ipcMain.handle(SKILL_IPC.IMPORT_INSTALL, (_event, input: unknown): SkillInfo => {
+  router.handle(SKILL_IPC.IMPORT_INSTALL, (_event, input: unknown): SkillInfo => {
     const record = (input ?? {}) as Partial<SkillImportInstallInput>
     if (typeof record.path !== 'string' || !record.path) throw new Error('文件路径无效')
     if (record.projectIds !== undefined && !Array.isArray(record.projectIds)) {
@@ -60,12 +66,12 @@ export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStor
     return info
   })
 
-  ipcMain.handle(SKILL_IPC.DETAIL, (_event, name: unknown): SkillDetail => {
+  router.handle(SKILL_IPC.DETAIL, (_event, name: unknown): SkillDetail => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
     return store.detail(name)
   })
 
-  ipcMain.handle(SKILL_IPC.READ_RESOURCE, (_event, name: unknown, resource: unknown): string => {
+  router.handle(SKILL_IPC.READ_RESOURCE, (_event, name: unknown, resource: unknown): string => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
     if (typeof resource !== 'string' || !resource) throw new Error('资源路径无效')
     return store.loadResource(name, resource)
@@ -73,24 +79,24 @@ export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStor
 
   // 用系统默认程序打开资源：路径同样由宿主在技能目录内解析，渲染层不碰绝对路径。
   // 不抛错而返回结果：系统里没有能打开该类型的程序是常见情况，应当告知而不是报错。
-  ipcMain.handle(
+  router.handle(
     SKILL_IPC.OPEN_RESOURCE,
     async (_event, name: unknown, resource: unknown): Promise<SkillOpenResourceResult> => {
       if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
       if (typeof resource !== 'string' || !resource) throw new Error('资源路径无效')
       const absolute = store.resolveResourcePath(name, resource)
-      const message = await shell.openPath(absolute)
+      const message = await opener.openPath(absolute)
       return { ok: message === '', message }
     },
   )
 
-  ipcMain.handle(SKILL_IPC.SET_GLOBAL, (_event, name: unknown, global: unknown): void => {
+  router.handle(SKILL_IPC.SET_GLOBAL, (_event, name: unknown, global: unknown): void => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
     if (typeof global !== 'boolean') throw new Error('启用状态参数错误')
     store.setGlobal(name, global)
   })
 
-  ipcMain.handle(SKILL_IPC.SET_META, (_event, name: unknown, meta: unknown): SkillInfo => {
+  router.handle(SKILL_IPC.SET_META, (_event, name: unknown, meta: unknown): SkillInfo => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
     const record = (meta ?? {}) as Partial<SkillMetaInput>
     return store.setMeta(name, {
@@ -101,7 +107,7 @@ export function registerSkillIpc(store: SkillStore, projects: ProjectSessionStor
     })
   })
 
-  ipcMain.handle(SKILL_IPC.REMOVE, (_event, name: unknown): void => {
+  router.handle(SKILL_IPC.REMOVE, (_event, name: unknown): void => {
     if (typeof name !== 'string' || !name) throw new Error('技能名称无效')
     store.remove(name)
     // 清理引用与指定：删技能不留悬空名（运行时本就跳过，这里让 UI 也干净）。

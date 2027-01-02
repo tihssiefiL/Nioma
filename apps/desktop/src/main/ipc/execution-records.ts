@@ -1,6 +1,5 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, dialog, ipcMain } from 'electron'
 import {
   AGENT_IPC,
   isTimelineRequestView,
@@ -10,6 +9,8 @@ import {
 } from '@nioma/protocol'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import type { ExecutionRecordService } from '../services/execution-record-service'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -38,9 +39,13 @@ function parseExportOptions(value: unknown): ExecutionRecordExportOptions {
 export function registerExecutionRecordIpc(
   service: ExecutionRecordService,
   store: ProjectSessionStore,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  documentsDir: string,
 ): void {
-  ipcMain.handle(AGENT_IPC.EXECUTION_TIMELINE, async (event, raw: unknown) => {
-    if (event.senderFrame !== event.sender.mainFrame) return null
+  router.handle(AGENT_IPC.EXECUTION_TIMELINE, async (event, raw: unknown) => {
+    const ev = event as { senderFrame?: unknown; sender?: { mainFrame?: unknown } } | null
+    if (!ev?.sender || ev.senderFrame !== ev.sender.mainFrame) return null
     const input = asRecord(raw)
     if (!input) return null
     const action = input.action
@@ -166,9 +171,9 @@ export function registerExecutionRecordIpc(
         if (!sessionId || !runId) return { saved: false }
         const options = parseExportOptions(input.options)
         const report = await service.exportReport(sessionId, runId, options)
-        const { canceled, filePath } = await dialog.showSaveDialog({
+        const { canceled, filePath } = await dialogs.showSaveDialog({
           title: '导出执行记录',
-          defaultPath: join(app.getPath('documents'), report.filename),
+          defaultPath: join(documentsDir, report.filename),
           filters:
             options.format === 'json'
               ? [{ name: 'JSON', extensions: ['json'] }]

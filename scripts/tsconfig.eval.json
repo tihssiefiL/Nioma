@@ -26,7 +26,11 @@
     "../scripts/lib/agent-eval/round23/round23.9-statistics.ts",
     "../scripts/lib/agent-eval/round23/round23.9-replay.ts",
     "../scripts/lib/agent-eval/round24.3/**/*.ts",
-    "../scripts/lib/agent-eval/round24.3.1/**/*.ts"
+    "../scripts/lib/agent-eval/round24.3.1/**/*.ts",
+    "../scripts/eval-round24.4.1.ts",
+    "../scripts/eval-round24.4.2.ts",
+    "../scripts/eval-round24.4.1.1.ts",
+    "../scripts/lib/agent-eval/round24.4.1/**/*.ts"
   ],
   "exclude": [
     "../scripts/lib/agent-eval/**/*.test.ts"

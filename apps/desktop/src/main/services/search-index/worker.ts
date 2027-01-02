@@ -26,6 +26,7 @@ const runtime = createWorkerRuntime({
       ledgerPath: init.ledgerPath,
       key: init.key,
       keyId: init.keyId,
+      ...(init.batchLimits ? { batchLimits: init.batchLimits } : {}),
       ...(sessionSource ? { sessionSource } : {}),
     })
   },

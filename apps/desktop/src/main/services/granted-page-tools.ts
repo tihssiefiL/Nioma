@@ -3,7 +3,7 @@
  *
  * 与 `granted-web-search.ts` 同一模式：这里只做参数校验、调用注入的
  * `PageCaller`、把返回格式化成模型可读的文本。真实能力在主进程
- * `page-session.ts`，因此工具本体保持纯函数、可静态导入、可单测。
+ * `ipc/electron-page-session.ts`，因此工具本体保持纯函数、可静态导入、可单测。
  *
  * 会话归属由 runtime 注入（与 memory/todo 工具同模式）：模型永远拿不到
  * sessionId，也就不可能把页面操作打到别的会话上。

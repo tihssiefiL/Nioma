@@ -38,7 +38,13 @@ import {
 } from './atoms/session-status-atoms'
 import { ChatView } from './components/ChatView'
 import { AnalysisFlow } from './components/AnalysisFlow'
-import { pruneSessionChatsOutsideProject, pushRuntimeEvents, trimSessionChatCache } from './atoms/chat-atoms'
+import {
+  pruneSessionChatsOutsideProject,
+  pushRuntimeEvents,
+  sessionChatCacheSnapshot,
+  trimSessionChatCache,
+} from './atoms/chat-atoms'
+import { highlightCacheSize } from './lib/syntax-highlight'
 import { InteractionOverlay } from './components/InteractionOverlay'
 import { DirectoryGrantDialog } from './components/DirectoryGrantDialog'
 import { SearchDialog } from './components/SearchDialog'
@@ -170,6 +176,31 @@ export function App(): React.JSX.Element {
       setChannels([])
     }
   }
+
+  // D1：低频上报渲染层缓存/DOM 纯数字统计给主进程诊断摘要（不含任何内容）。
+  useEffect(() => {
+    const report = (): void => {
+      const api = window.nioma?.diagnostics?.reportRendererStats
+      if (typeof api !== 'function') return
+      const snapshot = sessionChatCacheSnapshot()
+      void api({
+        chatCacheSize: snapshot.size,
+        chatCacheWeight: snapshot.totalWeight,
+        highlightEntries: highlightCacheSize(),
+        heightCacheEntries: snapshot.heightCache.heights,
+        heightCacheSessions: snapshot.heightCache.sessions,
+        domNodes: document.querySelectorAll('*').length,
+        visibleMessages: document.querySelectorAll('.message').length,
+      }).catch(() => undefined)
+    }
+    // 首次上报延后到首屏 load 之后，避免在 did-finish-load 前遍历 DOM / 触发 IPC。
+    const initial = window.setTimeout(report, 1200)
+    const timer = window.setInterval(report, 5000)
+    return () => {
+      window.clearTimeout(initial)
+      window.clearInterval(timer)
+    }
+  }, [])
 
   useEffect(() => {
     void refreshChannels()

@@ -1,6 +1,5 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, dialog, ipcMain } from 'electron'
 import { PLUGIN_FILE_EXTENSION, PLUGIN_IPC } from '@nioma/protocol'
 import type {
   PluginCloneInput,
@@ -22,6 +21,8 @@ import {
   isWorkspacePending,
   workspaceRootOf,
 } from '../services/workspace-authorization'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 export interface PluginIpcOptions {
   /** 可发现的插件项目列表（扫描各项目 plugins/ 下的插件目录）；缺省不发现。 */
@@ -37,19 +38,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function registerPluginIpc(manager: PluginManager, options: PluginIpcOptions = {}): void {
-  ipcMain.handle(PLUGIN_IPC.LIST, (): PluginSnapshot => manager.list())
+export function registerPluginIpc(
+  manager: PluginManager,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  documentsDir: string,
+  options: PluginIpcOptions = {},
+): void {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
+  handle(PLUGIN_IPC.LIST, (): PluginSnapshot => manager.list())
 
-  ipcMain.handle(PLUGIN_IPC.GET, (_event, id: unknown): PluginDetail => {
+  handle(PLUGIN_IPC.GET, (_event, id: unknown): PluginDetail => {
     return manager.get(assertId(id, '插件 ID 无效'))
   })
 
-  ipcMain.handle(PLUGIN_IPC.PREVIEW_IMPORT, (_event, path: unknown): PluginImportPreview => {
+  handle(PLUGIN_IPC.PREVIEW_IMPORT, (_event, path: unknown): PluginImportPreview => {
     if (typeof path !== 'string' || !path) throw new Error('插件路径无效')
     return manager.previewImport(path)
   })
 
-  ipcMain.handle(PLUGIN_IPC.INSTALL, (_event, input: unknown): PluginSnapshot => {
+  handle(PLUGIN_IPC.INSTALL, (_event, input: unknown): PluginSnapshot => {
     if (!isRecord(input)) throw new Error('安装参数无效')
     if (typeof input.path !== 'string' || !input.path) throw new Error('插件路径无效')
     const enable = input.enable
@@ -73,12 +83,12 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
   })
 
   // 导出走系统保存对话框：主进程生成内容，取消则不写盘。
-  ipcMain.handle(PLUGIN_IPC.EXPORT, async (_event, id: unknown): Promise<PluginExportResult> => {
+  handle(PLUGIN_IPC.EXPORT, async (_event, id: unknown): Promise<PluginExportResult> => {
     const pluginId = assertId(id, '插件 ID 无效')
     const { fileName, data } = manager.exportArchive(pluginId)
-    const { canceled, filePath } = await dialog.showSaveDialog({
+    const { canceled, filePath } = await dialogs.showSaveDialog({
       title: '导出插件',
-      defaultPath: join(app.getPath('documents'), fileName),
+      defaultPath: join(documentsDir, fileName),
       filters: [
         {
           name: 'Nioma 插件',
@@ -91,19 +101,19 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
     return { saved: true, path: filePath }
   })
 
-  ipcMain.handle(PLUGIN_IPC.UNINSTALL, (_event, id: unknown): PluginSnapshot => {
+  handle(PLUGIN_IPC.UNINSTALL, (_event, id: unknown): PluginSnapshot => {
     return manager.uninstall(assertId(id, '插件 ID 无效'))
   })
 
-  ipcMain.handle(PLUGIN_IPC.ENABLE, (_event, id: unknown): PluginSnapshot => {
+  handle(PLUGIN_IPC.ENABLE, (_event, id: unknown): PluginSnapshot => {
     return manager.enable(assertId(id, '插件 ID 无效'))
   })
 
-  ipcMain.handle(PLUGIN_IPC.DISABLE, (_event, id: unknown): PluginSnapshot => {
+  handle(PLUGIN_IPC.DISABLE, (_event, id: unknown): PluginSnapshot => {
     return manager.disable(assertId(id, '插件 ID 无效'))
   })
 
-  ipcMain.handle(
+  handle(
     PLUGIN_IPC.SET_PROJECT_ENABLED,
     (_event, projectId: unknown, pluginId: unknown, enabled: unknown): PluginSnapshot => {
       if (typeof projectId !== 'string' || !projectId.trim()) throw new Error('项目 ID 无效')
@@ -115,11 +125,11 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
     },
   )
 
-  ipcMain.handle(PLUGIN_IPC.GET_CONFIG, (_event, id: unknown): PluginConfigState => {
+  handle(PLUGIN_IPC.GET_CONFIG, (_event, id: unknown): PluginConfigState => {
     return manager.getConfig(assertId(id, '插件 ID 无效'))
   })
 
-  ipcMain.handle(
+  handle(
     PLUGIN_IPC.UPDATE_CONFIG,
     (_event, id: unknown, input: unknown): PluginConfigState => {
       const pluginId = assertId(id, '插件 ID 无效')
@@ -161,15 +171,15 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
   )
 
   // 「导入本地目录」：只选目录，不建任何东西；取消返回 null。
-  ipcMain.handle(PLUGIN_IPC.PICK_DIRECTORY, async (): Promise<string | null> => {
-    const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+  handle(PLUGIN_IPC.PICK_DIRECTORY, async (): Promise<string | null> => {
+    const result = await dialogs.showOpenDialog({ properties: ['openDirectory'] })
     if (result.canceled || !result.filePaths[0]) return null
     return result.filePaths[0]
   })
 
   // 项目里发现的插件目录（Agent 用插件创建器生成到 plugins/<slug>/）：只读发现，
   // 导入仍走 previewImport → 用户确认。
-  ipcMain.handle(PLUGIN_IPC.DISCOVER, (): PluginDiscoveredSource[] => {
+  handle(PLUGIN_IPC.DISCOVER, (): PluginDiscoveredSource[] => {
     const projects = (options.listProjects?.() ?? []).filter((project) => !isWorkspacePending(project))
     return discoverProjectPlugins(
       projects.map((project) => ({ ...project, root: workspaceRootOf(project) })),
@@ -178,7 +188,7 @@ export function registerPluginIpc(manager: PluginManager, options: PluginIpcOpti
 
   // 复制为自定义插件：把白名单导出内容写到项目 plugins/<dir>/ 作为本地副本，
   // 之后可在对话里修改，再回插件中心「导入」。
-  ipcMain.handle(PLUGIN_IPC.CLONE, (_event, input: unknown): PluginCloneResult => {
+  handle(PLUGIN_IPC.CLONE, (_event, input: unknown): PluginCloneResult => {
     if (!isRecord(input)) throw new Error('复制参数无效')
     if (typeof input.id !== 'string' || !input.id) throw new Error('插件 ID 无效')
     if (typeof input.projectId !== 'string' || !input.projectId) throw new Error('项目 ID 无效')

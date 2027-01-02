@@ -1,24 +1,17 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it } from 'vitest'
 import { PROJECT_IPC } from '@nioma/protocol'
 import { ProjectSessionStore } from '../services/project-session-store'
+import { createMemoryIpcRouter } from '../core/ipc-router'
 import { registerProjectIpc } from './projects'
-
-const { handle } = vi.hoisted(() => ({ handle: vi.fn() }))
-vi.mock('electron', () => ({
-  ipcMain: { handle },
-  dialog: {},
-  BrowserWindow: { getAllWindows: () => [] },
-}))
 
 let tempDir: string | null = null
 
 afterEach(() => {
   if (tempDir) rmSync(tempDir, { recursive: true, force: true })
   tempDir = null
-  handle.mockClear()
 })
 
 it('notifies the search index of the sessions removed with a project', async () => {
@@ -33,16 +26,20 @@ it('notifies the search index of the sessions removed with a project', async () 
   const b1 = store.createSession({ projectId: projectB.id, title: 'b1', channelId: 'ch-1', modelId: 'm-1' })
 
   const removed: string[][] = []
-  handle.mockClear()
-  registerProjectIpc(store, undefined, undefined, (sessionIds) => {
-    removed.push([...sessionIds])
-  })
-  const remove = handle.mock.calls.find(([channel]) => channel === PROJECT_IPC.REMOVE)![1] as (
-    event: unknown,
-    id: unknown,
-  ) => Promise<{ removed: boolean }>
+  const router = createMemoryIpcRouter()
+  registerProjectIpc(
+    store,
+    router,
+    { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showSaveDialog: async () => ({ canceled: true }) },
+    { openPath: async () => '', showItemInFolder: () => undefined, openExternal: async () => undefined, trashItem: async () => undefined },
+    undefined,
+    undefined,
+    (sessionIds: string[]) => {
+      removed.push([...sessionIds])
+    },
+  )
 
-  await expect(remove(null, projectA.id)).resolves.toMatchObject({ removed: true })
+  await expect(router.invoke(PROJECT_IPC.REMOVE, projectA.id)).resolves.toMatchObject({ removed: true })
 
   expect(removed).toHaveLength(1)
   expect(removed[0]).toHaveLength(2)

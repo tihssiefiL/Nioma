@@ -143,6 +143,21 @@ describe('AttachmentService', () => {
     expect(service.resolve('s1', [markdown.id])[0]?.text).toBe('# 标题\n\n**重点**\n')
   })
 
+  it('内联文本只读取上限前缀，大二进制附件不整份读入文本', () => {
+    const { service } = fixture()
+    const longText = 'y'.repeat(64 * 1024 + 512)
+    const binaryData = Buffer.concat([Buffer.from([0, 1, 2, 3]), Buffer.alloc(3 * 1024 * 1024, 0)])
+    const imported = service.importPaths('s1', [
+      sourceFile('big.log', Buffer.from(longText)),
+      sourceFile('big.bin', binaryData),
+    ])
+    const resolved = service.resolve('s1', imported.map((item) => item.id))
+    expect(resolved[0]?.truncated).toBe(true)
+    expect(resolved[0]?.text).toBe(longText.slice(0, 64 * 1024))
+    expect(resolved[1]?.text).toBeUndefined()
+    expect(resolved[1]?.data).toBeUndefined()
+  })
+
   it('creates pasted images from validated base64 and preserves their actual MIME type', () => {
     const { service } = fixture()
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
@@ -417,4 +432,41 @@ it('backfills old upload hashes and checks the stored file again after edits', (
   expect(index.fingerprints[first.id].sha256).toBe('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824')
   writeFileSync(join(service.uploadRoot('s1'), first.id + '-a.txt'), 'world')
   expect(service.createFile('s1', input, 'a.txt').id).not.toBe(first.id)
+})
+
+it('拒绝尾位非零的非规范 base64，并接受规范编码', () => {
+  const { service } = fixture()
+  expect(service.createFile('s1', Buffer.from('hello').toString('base64'), 'a.txt').name).toBe('a.txt')
+  // 'aGVsbG8=' 最后有效字符改为 '9'：解码出的字节相同，但属于非规范编码。
+  expect(() => service.createFile('s1', 'aGVsbG9=', 'b.txt')).toThrow('base64')
+  // 'QR==' 与规范 'QQ==' 解码同为单字节，但尾位非零应拒绝。
+  expect(() => service.createFile('s1', 'QR==', 'c.txt')).toThrow('base64')
+  expect(service.createFile('s1', 'QQ==', 'd.txt').size).toBe(1)
+  expect(() => service.createFile('s1', 'QQ=', 'e.txt')).toThrow('base64')
+  // 无填充（长度 3 的倍数）的全部合法编码都应接受。
+  expect(service.createFile('s1', 'QUJD', 'f.txt').size).toBe(3)
+})
+
+
+it('内联图片优化器：成功时用优化后的字节，抛错时回退原图（O7）', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'nioma-att-opt-'))
+  tempDir = temp
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+  let calls = 0
+  const optimizer = () => {
+    calls += 1
+    return { data: Buffer.from('optimized-bytes'), mimeType: 'image/png' }
+  }
+  const service = new AttachmentService(join(temp, 'sessions'), undefined, undefined, optimizer)
+  const image = service.createImage('s1', png.toString('base64'), 'pixel.png', 'image/png')
+  const resolved = service.resolve('s1', [image.id])
+  expect(calls).toBe(1)
+  expect(resolved[0]?.data).toBe(Buffer.from('optimized-bytes').toString('base64'))
+  expect(resolved[0]?.mimeType).toBe('image/png')
+
+  const throwing = () => {
+    throw new Error('decode failed')
+  }
+  const fallback = new AttachmentService(join(temp, 'sessions'), undefined, undefined, throwing)
+  expect(fallback.resolve('s1', [image.id])[0]?.data).toBe(png.toString('base64'))
 })

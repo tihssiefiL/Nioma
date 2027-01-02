@@ -17,6 +17,7 @@ import {
   type RuntimePayloadMap,
   type TurnOutcomeSummary,
   type Usage,
+  DELEGATION_DEFAULT_TIMEOUT_MS,
   DELEGATION_DIAGNOSTIC_CHAR_LIMIT,
   DELEGATION_OUTPUT_CHAR_LIMIT,
 } from '@nioma/protocol'
@@ -40,6 +41,7 @@ import type { PluginManager } from './plugins/plugin-manager'
 import { buildPluginRunPlan, mergePluginSkills, pluginOnlyMcpPlan } from './plugin-run'
 import type { ProjectTodoStore } from './project-todo-store'
 import {
+  restrictGrantsToRead,
   resolveChildRoleConfig,
   type EffectiveChildRole,
 } from './child-session-policy'
@@ -110,13 +112,16 @@ export interface DelegationDeps {
 /** How many children one parent may run at once. */
 export const MAX_CHILDREN_PER_PARENT = 4
 /** Whole-batch deadline. A child beyond this is stopped and reported as timeout. */
-export const DELEGATION_TIMEOUT_MS = 10 * 60_000
+export const DELEGATION_TIMEOUT_MS = DELEGATION_DEFAULT_TIMEOUT_MS
+const CHILD_IDLE_MS = 10 * 60_000
 /** Sidebar title budget, matching the auto-title rule for fresh sessions. */
 const TITLE_CHAR_LIMIT = 30
 
 type ChildStatus = 'queued' | 'starting' | 'running' | 'done' | 'failed' | 'stopped' | 'timeout' | 'blocked'
 
 interface ChildRun {
+  watchIdle?: boolean
+  idleTimer?: ReturnType<typeof setTimeout>
   childSessionId: string
   parentSessionId: string
   /** Run that asked for this child; stopping it stops the child. */
@@ -433,6 +438,8 @@ export class DelegationService {
         policy: policyFor(index),
         fingerprint: fingerprints[index]!,
       })
+      // 显式设置预算的调用方（如需求分析）继续按自身批次截止时间执行。
+      created.child.watchIdle = input.timeoutMs === undefined
       firstEntries.push({ index, task, fingerprint: fingerprints[index]!, policy: policyFor(index), ...created })
     }
 
@@ -707,7 +714,8 @@ export class DelegationService {
       runStatus,
       settledStatus: status,
       ...(outcome ? { outcome } : {}),
-      output,
+      // 没有实际文本时，宿主生成的说明不能算交付证据。
+      output: rawOutput,
       changes: event.changes ?? [],
       projectRoot: child.projectRoot,
       truncated: child.outputTruncated,
@@ -939,6 +947,12 @@ export class DelegationService {
     this.settle(child, 'blocked', { diagnostic: reason, output: '' })
   }
 
+  /** 只刷新对应子任务，不让活跃的兄弟任务掩盖卡死。 */
+  markChildProgress(runId: string): void {
+    const id = this.byRunId.get(runId)
+    if (id) this.children.get(id)?.idleTimer?.refresh()
+  }
+
   private async queueChild(child: ChildRun, args: ChildLaunchArgs): Promise<void> {
     if (child.status !== 'queued') return
     if (!child.childSessionId) return
@@ -969,6 +983,15 @@ export class DelegationService {
         return
       }
       child.status = 'starting'
+      if (child.watchIdle) {
+        child.idleTimer = setTimeout(() => {
+          if (child.status !== 'running' && child.status !== 'starting') return
+          this.settle(child, 'timeout', {
+            diagnostic: describeError('DELEGATION_TIMEOUT', '连续 10 分钟无运行进展'),
+          })
+          if (child.runId) void this.deps.runtime.cancelRun(child.runId).catch(() => undefined)
+        }, CHILD_IDLE_MS)
+      }
       child.startedAt = this.now()
       this.updateBatchChild(child.batchKey, child.childSessionId, {
         status: 'starting',
@@ -1007,7 +1030,6 @@ export class DelegationService {
         grants: this.childGrants(
           child.childSessionId,
           args.projectId,
-          args.projectRoot,
           roleConfig.writeScope,
         ),
         context: this.childContext(args.projectId, args.parentSessionId, child.childSessionId),
@@ -1044,6 +1066,7 @@ export class DelegationService {
         return
       }
       child.status = 'running'
+      child.idleTimer?.refresh()
       this.updateRecent(child, 'running')
       this.updateBatchChild(child.batchKey, child.childSessionId, {
         childRunId: runId,
@@ -1064,26 +1087,19 @@ export class DelegationService {
   private childGrants(
     childSessionId: string,
     projectId: string,
-    projectRoot: string,
     writeScope: ChildWriteScope,
   ): AgentGrant[] {
     const project = this.deps.store.getProject(projectId)
     if (!project) throw new Error(describeError('DELEGATION_UNAVAILABLE', '会话没有绑定项目'))
     assertWorkspaceActive(project, '启动子 Agent')
-    const projectGrant = projectGrants(project).find((grant) => grant.source === 'project')
-    if (!projectGrant) {
+    // 与 agent:send 一致，在实际启动时重新过滤待授权、已撤销或不可用的引用。
+    const scope: AgentGrant[] = projectGrants(project).map(({ root, mode }) => ({
+      root, mode, source: 'project',
+    }))
+    if (!scope.length) {
       throw new Error('WORKSPACE_REAUTH_REQUIRED: 工作区待重新绑定/授权，拒绝启动子 Agent')
     }
-    const grants: AgentGrant[] = [
-      {
-        root: projectGrant.root,
-        // 只读档位或项目根仅授权只读时，子会话不得提权到写。
-        mode:
-          writeScope === 'readonly' || projectGrant.mode === 'read' ? 'read' : 'write',
-        source: 'project',
-      },
-    ]
-    void projectRoot
+    const grants = writeScope === 'readonly' ? restrictGrantsToRead(scope) : scope
     // Its own generated directory: the turn prompt points the model here, and
     // the path is derived from the child's id, so it must be granted explicitly.
     if (this.deps.attachments) {
@@ -1159,6 +1175,7 @@ export class DelegationService {
     ) {
       return
     }
+    clearTimeout(child.idleTimer)
     child.status = status
     child.finishedAt = this.now()
     if (fields.output !== undefined) child.output = fields.output

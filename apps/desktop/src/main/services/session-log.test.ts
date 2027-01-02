@@ -763,3 +763,48 @@ describe('SessionLog.onAppend', () => {
     expect(log.readTurns('s1').map((turn) => turn.id)).toEqual(['t1'])
   })
 })
+
+describe('异步分页历史读取（O12）', () => {
+  it('readRecentTurnsAsync / readTurnsBeforeAsync 按页返回且与完整读取语义一致', async () => {
+    const log = createLog()
+    const s = 'page-1'
+    for (let i = 0; i < 5; i += 1) {
+      log.appendTurnStart(s, `t${i}`, `问题 ${i}`)
+      log.appendTurnEnd(s, { id: `t${i}`, text: `回答 ${i}`, status: 'done', changes: [] })
+    }
+    const first = await log.readRecentTurnsAsync(s, 2)
+    expect(first.turns.map((t) => t.id)).toEqual(['t3', 't4'])
+    expect(first.hasMore).toBe(true)
+
+    const second = await log.readTurnsBeforeAsync(s, 't3', 2)
+    expect(second?.turns.map((t) => t.id)).toEqual(['t1', 't2'])
+    expect(second?.hasMore).toBe(true)
+
+    const third = await log.readTurnsBeforeAsync(s, 't1', 2)
+    expect(third?.turns.map((t) => t.id)).toEqual(['t0'])
+    expect(third?.hasMore).toBe(false)
+
+    // 游标不在当前分支返回 null，由调用方回退完整加载。
+    expect(await log.readTurnsBeforeAsync(s, 'missing', 2)).toBeNull()
+    // 未结束轮次按中断返回，与同步 readTurns 一致。
+    log.appendTurnStart(s, 't5', '未结束')
+    const latest = await log.readRecentTurnsAsync(s, 2)
+    expect(latest.turns.at(-1)).toMatchObject({ id: 't5', status: 'interrupted' })
+  })
+
+  it('分页读取在分支回退后按当前分支计算', async () => {
+    const log = createLog()
+    const s = 'page-branch'
+    for (const id of ['a', 'b', 'c']) {
+      log.appendTurnStart(s, id, id)
+      log.appendTurnEnd(s, { id, text: id, status: 'done', changes: [] })
+    }
+    log.appendBranch(s, 'a', 'c')
+    const page = await log.readRecentTurnsAsync(s, 10)
+    expect(page.turns.map((t) => t.id)).toEqual(['a'])
+    expect(page.hasMore).toBe(false)
+    expect(page.branched).toBe(true)
+  })
+})
+
+

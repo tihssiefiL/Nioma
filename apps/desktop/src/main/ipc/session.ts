@@ -1,4 +1,3 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -34,6 +33,8 @@ import type {
   SessionTaskStatus,
   TodoItem,
 } from '@nioma/protocol'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs, PlatformOpener } from '../core/platform'
 import type { SessionLog } from '../services/session-log'
 import { exportSessionJson, exportSessionMarkdown, searchSessionsWithIndex } from '../services/session-search'
 import type { SessionSearchIndex } from '../services/session-search'
@@ -54,6 +55,8 @@ import type { AttachmentService } from '../services/attachment-service'
 import type { McpStore } from '../services/mcp-store'
 import { forkSession, type ForkRuntime } from '../services/session-fork'
 import { removeSessionWithChildren } from '../services/session-removal'
+import { trackIpcResult } from '../services/ipc-metrics'
+import { buildChangeHistory } from '../services/change-history'
 import { getConfigDir } from '../config-paths'
 import { resolveChangeBackupStore } from '../storage/change-backup'
 import { setGeneralTools } from '../services/session-tools'
@@ -91,31 +94,29 @@ function assertRewindInput(input: unknown): SessionRewindInput {
 }
 
 /** 进度是会话自己的状态，任何窗口都在看同一份，所以直接广播聚合值。 */
-function pushTaskProgress(progress: SessionTaskProgress): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.TASK_PROGRESS, progress)
-  }
+function pushTaskProgress(router: CoreIpcRouter, progress: SessionTaskProgress): void {
+  router.broadcast(SESSION_PUSH.TASK_PROGRESS, progress)
 }
 
 /** 会话记录变化（改名 / 星标 / 归档）：桌面其它窗口与手机端操作都要让所有窗口立刻更新那一行。 */
-function pushSessionUpdated(session: SessionInfo): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.UPDATED, session)
-  }
+function pushSessionUpdated(router: CoreIpcRouter, session: SessionInfo): void {
+  router.broadcast(SESSION_PUSH.UPDATED, session)
 }
 
 /** 会话移除了（含级联子会话）：窗口据此抹掉行与缓存，不靠重新拉列表。 */
-function pushSessionRemoved(removed: string[]): void {
+function pushSessionRemoved(router: CoreIpcRouter, removed: string[]): void {
   if (removed.length === 0) return
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(SESSION_PUSH.REMOVED, { removed })
-  }
+  router.broadcast(SESSION_PUSH.REMOVED, { removed })
 }
 
 export function registerSessionIpc(
   sessionLog: SessionLog,
   store: ProjectSessionStore,
   channelService: ChannelService,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  opener: Pick<PlatformOpener, 'openPath'>,
+  documentsDir: string,
   todos?: ProjectTodoStore,
   interactions?: InteractionBroker,
   attachments?: AttachmentService,
@@ -144,6 +145,9 @@ export function registerSessionIpc(
   /** 会话级加密业务数据清理（引用等）。 */
   onSessionDataCleanup?: (sessionId: string) => void,
 ): void {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
   /** Server names a session choice may point at, for pruning removed servers. */
   const knownMcpServers = (): string[] => mcpStore?.list().map((server) => server.name) ?? []
   // B1.1 写入前复核：撤销 / 检查点恢复也是真实写入，按最新项目登记表再判一次。
@@ -203,9 +207,9 @@ export function registerSessionIpc(
     store.markLegacyMigrated()
   }
 
-  ipcMain.handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
+  handle(SESSION_IPC.LIST, (): SessionInfo[] => store.listAllSessions())
 
-  ipcMain.handle(SESSION_IPC.CREATE, (_event, input?: SessionCreateInput): SessionInfo => {
+  handle(SESSION_IPC.CREATE, (_event, input?: SessionCreateInput): SessionInfo => {
     const mode: SessionMode = input?.mode === 'chat' ? 'chat' : 'agent'
     const requestedScope = input?.scope
     if (requestedScope !== undefined && requestedScope !== 'general' && requestedScope !== 'project') {
@@ -262,7 +266,7 @@ export function registerSessionIpc(
   })
 
   // 打开通用会话的工作目录：路径由主进程按 sessionId 解析，渲染层不传路径。
-  ipcMain.handle(SESSION_IPC.OPEN_WORKSPACE, async (_event, sessionId: unknown): Promise<boolean> => {
+  handle(SESSION_IPC.OPEN_WORKSPACE, async (_event, sessionId: unknown): Promise<boolean> => {
     const id = assertSessionId(sessionId)
     const session = store.getSession(id)
     if (!session) throw new Error('会话不存在，请刷新会话列表')
@@ -270,13 +274,13 @@ export function registerSessionIpc(
       throw new Error(describeError('CAPABILITY_UNAVAILABLE', '只有通用助手会话有独立工作目录'))
     }
     const dir = ensureGeneralWorkspace(id)
-    const error = await shell.openPath(dir)
+    const error = await opener.openPath(dir)
     if (error) throw new Error(describeError('REVEAL_FAILED', error))
     return true
   })
 
   // 读取通用会话工作目录内的文本文件（报告预览）：只读、限大小、必须仍在工作目录内。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.READ_WORKSPACE_FILE,
     (_event, sessionId: unknown, relativePath: unknown): { path: string; text: string } | null => {
       const id = assertSessionId(sessionId)
@@ -300,7 +304,7 @@ export function registerSessionIpc(
   )
 
   // 列出通用会话工作目录内的文件（报告等产物）：只列文件，限深度与数量。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.LIST_WORKSPACE_FILES,
     (_event, sessionId: unknown): Array<{ path: string; size: number; modifiedAt: number }> => {
       const id = assertSessionId(sessionId)
@@ -343,7 +347,7 @@ export function registerSessionIpc(
 
   // 通用会话的工具开关：空闲时切换，持久化后下一轮生效，保留消息与会话 ID。
   // 与远控（sessions/setTools）共用同一套服务：同一份校验与撤销副作用。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_TOOLS,
     (_event, sessionId: unknown, value: unknown): SessionInfo =>
       setGeneralTools(
@@ -354,7 +358,7 @@ export function registerSessionIpc(
           ...(isRunning ? { isRunning } : {}),
           ...(hasQueued ? { hasQueued } : {}),
           onUpdated: (updated) => {
-            pushSessionUpdated(updated)
+            pushSessionUpdated(router, updated)
             onSessionToolsChanged?.(updated.id)
           },
         },
@@ -365,7 +369,7 @@ export function registerSessionIpc(
 
   // 切换会话模型：与远控 `sessions/setModel` 共用同一个共享服务（运行中 / 待审批 /
   // 排队中一律拒绝），两端口径一致。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_CHANNEL,
     (_event, sessionId: unknown, channelId: unknown, modelId?: unknown): SessionInfo =>
       setSessionModel(
@@ -381,7 +385,7 @@ export function registerSessionIpc(
       ),
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_MCP,
     (_event, sessionId: unknown, choice: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
@@ -396,7 +400,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_SKILL_PINS,
     (_event, sessionId: unknown, names: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
@@ -412,7 +416,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_PLUGINS,
     (_event, sessionId: unknown, ids: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
@@ -427,7 +431,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_EXPERT,
     (_event, sessionId: unknown, expertId: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
@@ -440,7 +444,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_ARCHIVED,
     (_event, sessionId: unknown, archived: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
@@ -448,38 +452,38 @@ export function registerSessionIpc(
       // Reversible and cheap: no confirmation, and the row only moves between
       // the recent list and the archive group. 星标是纯标记，归档不动它。
       const updated = store.setSessionArchived(id, archived)
-      pushSessionUpdated(updated)
+      pushSessionUpdated(router, updated)
       return updated
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.SET_STARRED,
     (_event, sessionId: unknown, starred: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
       if (typeof starred !== 'boolean') throw new Error('星标状态无效')
       // 纯标记：不影响顺序，也不影响归档。
       const updated = store.setSessionStarred(id, starred)
-      pushSessionUpdated(updated)
+      pushSessionUpdated(router, updated)
       return updated
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.RENAME,
     (_event, sessionId: unknown, title: unknown): SessionInfo => {
       const id = assertSessionId(sessionId)
       if (typeof title !== 'string') throw new Error('会话名称无效')
       // 只改显示名：不碰 updatedAt，侧栏顺序与相对时间保持原样。
       const updated = store.renameSession(id, title)
-      pushSessionUpdated(updated)
+      pushSessionUpdated(router, updated)
       return updated
     },
   )
 
   // 检索：只搜当前分支，命中带上轮次与片段，界面负责跳转与高亮。
   // 索引可用时优先走索引；未启用/短查询/失败/返回 null 时回退到直接扫描。
-  ipcMain.handle(SESSION_IPC.SEARCH, async (_event, input: unknown): Promise<SessionSearchResult> => {
+  handle(SESSION_IPC.SEARCH, async (_event, input: unknown): Promise<SessionSearchResult> => {
     const record = (input ?? {}) as Partial<SessionSearchQuery>
     const query = typeof record.query === 'string' ? record.query.slice(0, 200) : ''
     const options: SessionSearchOptions = {
@@ -494,7 +498,7 @@ export function registerSessionIpc(
         ? { perSessionLimit: Math.max(1, Math.min(100, Math.trunc(record.perSessionLimit))) }
         : {}),
     }
-    return searchSessionsWithIndex(
+    const result = await searchSessionsWithIndex(
       {
         store,
         log: sessionLog,
@@ -503,10 +507,11 @@ export function registerSessionIpc(
       query,
       options,
     )
+    return trackIpcResult(SESSION_IPC.SEARCH, result)
   })
 
   // 导出：内容在本地生成，落盘走系统保存对话框；取消不算错误。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.EXPORT,
     async (
       _event,
@@ -523,9 +528,9 @@ export function registerSessionIpc(
           : exportSessionMarkdown({ store, log: sessionLog }, id)
 
       const name = (session.title || '会话').replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)
-      const { canceled, filePath } = await dialog.showSaveDialog({
+      const { canceled, filePath } = await dialogs.showSaveDialog({
         title: '导出对话',
-        defaultPath: join(app.getPath('documents'), `${name}.${kind === 'json' ? 'json' : 'md'}`),
+        defaultPath: join(documentsDir, `${name}.${kind === 'json' ? 'json' : 'md'}`),
         filters:
           kind === 'json'
             ? [{ name: 'JSON', extensions: ['json'] }]
@@ -537,7 +542,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(SESSION_IPC.REMOVE, (_event, id: unknown): SessionRemoveResult => {
+  handle(SESSION_IPC.REMOVE, (_event, id: unknown): SessionRemoveResult => {
     if (typeof id !== 'string' || !id) throw new Error('会话 ID 无效')
     // 只删索引，磁盘上的事件日志保留；需求分析的主会话会把名下子会话一起移除，
     // 否则只剩一批看不出归属的孤儿行。附件与项目改动不在这里处理——删对话
@@ -584,7 +589,7 @@ export function registerSessionIpc(
       },
       id,
     )
-    pushSessionRemoved(result.removed)
+    pushSessionRemoved(router, result.removed)
     try {
       onSessionsRemoved?.(result.removed)
     } catch {
@@ -595,17 +600,37 @@ export function registerSessionIpc(
     return result
   })
 
-  ipcMain.handle(SESSION_IPC.HISTORY, async (_event, sessionId: unknown) => {
+  handle(SESSION_IPC.HISTORY_PAGE, async (_event, input: unknown) => {
+    if (typeof input !== 'object' || input === null) throw new Error('分页参数无效')
+    const record = input as { sessionId?: unknown; limit?: unknown; beforeTurnId?: unknown }
+    if (typeof record.sessionId !== 'string' || !record.sessionId) throw new Error('会话 ID 无效')
+    const sessionId = record.sessionId
+    const limit =
+      typeof record.limit === 'number' && Number.isFinite(record.limit)
+        ? Math.max(1, Math.min(200, Math.trunc(record.limit)))
+        : 80
+    const options = { activeSession: isRunning?.(sessionId) === true }
+    const page =
+      typeof record.beforeTurnId === 'string' && record.beforeTurnId
+        ? await sessionLog.readTurnsBeforeAsync(sessionId, record.beforeTurnId, limit, options)
+        : await sessionLog.readRecentTurnsAsync(sessionId, limit, options)
+    return trackIpcResult(SESSION_IPC.HISTORY_PAGE, page)
+  })
+
+  handle(SESSION_IPC.HISTORY, async (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     // A dangling `turn/start` means either "still running" or "died mid-turn";
     // only this layer knows which, so the log cannot decide on its own.
-    return sessionLog.readTurnsAsync(sessionId, { activeSession: isRunning?.(sessionId) === true })
+    const turns = await sessionLog.readTurnsAsync(sessionId, {
+      activeSession: isRunning?.(sessionId) === true,
+    })
+    return trackIpcResult(SESSION_IPC.HISTORY, turns)
   })
 
   // Copy a conversation up to a turn into a new session. The source is left
   // untouched; every step lives in the fork service so a failure can undo the
   // half-written directory before the record ever appears in the list.
-  ipcMain.handle(
+  handle(
     SESSION_IPC.FORK,
     async (_event, input: unknown): Promise<SessionInfo> => {
       const request = assertForkInput(input)
@@ -633,7 +658,7 @@ export function registerSessionIpc(
   // 会话内回退：把当前分支的端点移回某一轮之前。只追加一条分支记录，Pi 侧的
   // 定位留到下一次发送（runtime 在 append 之前把 leaf 移过去），所以这里不需要
   // 改动 transcript 文件。
-  ipcMain.handle(
+  handle(
     SESSION_IPC.REWIND,
     (_event, input: unknown): SessionRewindResult => {
       const request = assertRewindInput(input)
@@ -652,11 +677,14 @@ export function registerSessionIpc(
       sessionLog.appendBranch(request.sessionId, fromTurnId, droppedFromTurnId)
 
       const next = sessionLog.readSession(request.sessionId)
-      return { turns: next.turns, dropped: view.turns.length - next.turns.length }
+      return trackIpcResult(SESSION_IPC.REWIND, {
+        turns: next.turns,
+        dropped: view.turns.length - next.turns.length,
+      })
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.RESTORE_CHECKPOINT,
     (
       _event,
@@ -680,17 +708,15 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(SESSION_IPC.CHANGE_HISTORY, (_event, sessionId: unknown): ChangeHistoryEntry[] => {
+  handle(SESSION_IPC.CHANGE_HISTORY, (_event, sessionId: unknown): ChangeHistoryEntry[] => {
     const id = assertSessionId(sessionId)
     const visible = new Set(sessionLog.readTurns(id).map((turn) => turn.id))
-    return sessionLog
-      .readAllTurns(id)
-      .filter((turn) => turn.changes.length > 0)
-      .map((turn) => ({ turn, hidden: !visible.has(turn.id) }))
+    const history = buildChangeHistory(sessionLog.readAllTurns(id), visible)
+    return trackIpcResult(SESSION_IPC.CHANGE_HISTORY, history)
   })
 
   // Reasoning bodies are bulky: fetched per turn, only when a block is opened.
-  ipcMain.handle(SESSION_IPC.THINKING, (_event, sessionId: unknown, turnId: unknown) => {
+  handle(SESSION_IPC.THINKING, (_event, sessionId: unknown, turnId: unknown) => {
     if (typeof turnId !== 'string' || !turnId) throw new Error('轮次 ID 无效')
     return sessionLog.readThinking(assertSessionId(sessionId), turnId)
   })
@@ -727,12 +753,12 @@ export function registerSessionIpc(
     // 撤销该轮时，它标记完成的步骤要退回未开始；否则进度会永久偏大，
     // 而用户看到的文件已经回到改之前。
     if (tasks && tasks.rollbackTurn(sessionId, turnId) > 0) {
-      pushTaskProgress(tasks.progress(sessionId))
+      pushTaskProgress(router, tasks.progress(sessionId))
       onTasksChanged?.(sessionId)
     }
   }
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.REVERT,
     (
       _event,
@@ -758,7 +784,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.REVERT_PREVIEW,
     (
       _event,
@@ -773,7 +799,7 @@ export function registerSessionIpc(
     },
   )
 
-  ipcMain.handle(
+  handle(
     SESSION_IPC.REVERT_TURN,
     (
       _event,
@@ -796,7 +822,7 @@ export function registerSessionIpc(
   )
 
   if (todos) {
-    ipcMain.handle(SESSION_IPC.TODO_LIST, (_event, sessionId: unknown): TodoItem[] => {
+    handle(SESSION_IPC.TODO_LIST, (_event, sessionId: unknown): TodoItem[] => {
       const id = assertSessionId(sessionId)
       const scope = todoScope(id)
       // Sessions from before the project-scoped store still have their list
@@ -805,18 +831,18 @@ export function registerSessionIpc(
       return todos.list(scope)
     })
 
-    ipcMain.handle(SESSION_IPC.TODO_ADD, (_event, sessionId: unknown, text: unknown): TodoItem => {
+    handle(SESSION_IPC.TODO_ADD, (_event, sessionId: unknown, text: unknown): TodoItem => {
       if (typeof text !== 'string' || !text.trim()) throw new Error('待办内容不能为空')
       const id = assertSessionId(sessionId)
       return todos.add(todoScope(id), text)
     })
 
-    ipcMain.handle(SESSION_IPC.TODO_TOGGLE, (_event, sessionId: unknown, id: unknown): TodoItem => {
+    handle(SESSION_IPC.TODO_TOGGLE, (_event, sessionId: unknown, id: unknown): TodoItem => {
       if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
       return todos.toggle(todoScope(assertSessionId(sessionId)), id)
     })
 
-    ipcMain.handle(SESSION_IPC.TODO_REMOVE, (_event, sessionId: unknown, id: unknown): void => {
+    handle(SESSION_IPC.TODO_REMOVE, (_event, sessionId: unknown, id: unknown): void => {
       if (typeof id !== 'string' || !id) throw new Error('待办 ID 无效')
       todos.remove(todoScope(assertSessionId(sessionId)), id)
     })
@@ -829,11 +855,11 @@ export function registerSessionIpc(
       if (isRunning?.(sessionId)) throw new Error('这一轮还在运行，等它结束再改步骤')
     }
 
-    ipcMain.handle(SESSION_IPC.TASK_LIST, (_event, sessionId: unknown): SessionTaskItem[] =>
+    handle(SESSION_IPC.TASK_LIST, (_event, sessionId: unknown): SessionTaskItem[] =>
       tasks.list(assertSessionId(sessionId)),
     )
 
-    ipcMain.handle(
+    handle(
       SESSION_IPC.TASK_PLAN,
       (_event, sessionId: unknown, steps: unknown): SessionTaskItem[] => {
         const id = assertSessionId(sessionId)
@@ -842,13 +868,13 @@ export function registerSessionIpc(
           throw new Error('步骤列表无效')
         }
         const items = tasks.plan(id, steps as string[])
-        pushTaskProgress(tasks.progress(id))
+        pushTaskProgress(router, tasks.progress(id))
         onTasksChanged?.(id)
         return items
       },
     )
 
-    ipcMain.handle(
+    handle(
       SESSION_IPC.TASK_SET_STATUS,
       (
         _event,
@@ -869,17 +895,17 @@ export function registerSessionIpc(
           // 「这是用户定的」，否则它会默默改回去。
           editedBy: 'user',
         })
-        pushTaskProgress(tasks.progress(id))
+        pushTaskProgress(router, tasks.progress(id))
         onTasksChanged?.(id)
         return item
       },
     )
 
-    ipcMain.handle(SESSION_IPC.TASK_CLEAR, (_event, sessionId: unknown): number => {
+    handle(SESSION_IPC.TASK_CLEAR, (_event, sessionId: unknown): number => {
       const id = assertSessionId(sessionId)
       assertIdle(id)
       const removed = tasks.clear(id)
-      pushTaskProgress(tasks.progress(id))
+      pushTaskProgress(router, tasks.progress(id))
       onTasksChanged?.(id)
       return removed
     })

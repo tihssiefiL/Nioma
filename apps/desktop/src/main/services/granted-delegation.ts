@@ -111,16 +111,9 @@ export function createDelegationTools(
 
   function renderOutcomes(outcomes: DelegationOutcome[]): { text: string; allFailed: boolean } {
     const blocks = outcomes.map((outcome, index) => {
-      const statusLabel =
-        outcome.status === 'done'
-          ? '完成'
-          : outcome.status === 'timeout'
-            ? '超时'
-            : outcome.status === 'stopped'
-              ? '已停止'
-              : outcome.status === 'blocked'
-                ? '已阻塞'
-                : '失败'
+      const statusLabel = outcome.delivery?.runStatus === 'done' && outcome.delivery.status === 'partial'
+        ? '结束'
+        : { done: '完成', timeout: '超时', stopped: '已停止', blocked: '已阻塞', failed: '失败' }[outcome.status]
       const seconds = (outcome.durationMs / 1000).toFixed(1)
       const roleLabel = outcome.role ? `，角色 ${DELEGATION_ROLE_LABELS[outcome.role]}` : ''
       const deliveryLabel = outcome.delivery
@@ -177,14 +170,28 @@ export function createDelegationTools(
       return `${head}\n${body}${diagnostic}${evidence}`
     })
 
-    const allFailed = outcomes.length > 0 && outcomes.every((item) => item.status !== 'done')
+    // 派发工具可以带回部分分析供父会话复核，子任务仍保留失败状态和证据。
+    // 不把实现、验证、写入失败或空输出当成可用报告。
+    const hasPartialReport = outcomes.some(({ status, delivery, outcome, output }) =>
+      status === 'failed' && delivery?.status === 'partial' && delivery.runStatus === 'done' &&
+      (delivery.role === 'general' || delivery.role === 'explore') &&
+      !delivery.acceptance.configured && delivery.changedFiles.length === 0 &&
+      outcome?.verification === 'not-run' && outcome.unresolvedTools.includes('read') &&
+      outcome.unresolvedTools.every((name) => name === 'read' || name === 'bash') &&
+      output.trim().length > 0,
+    )
+    const allFailed = !hasPartialReport && outcomes.length > 0 && outcomes.every((item) => item.status !== 'done')
     const actionable = outcomes.filter(
       (item) =>
         item.status !== 'done' ||
         (item.delivery && item.delivery.status !== 'verified') ||
         (item.role === 'explore' && item.delivery?.status === 'unverified'),
     )
-    const failedCount = outcomes.filter((item) => item.status !== 'done').length
+    const timeoutCount = outcomes.filter((item) => item.status === 'timeout').length
+    const failedCount = outcomes.filter((item) =>
+      item.status !== 'done' && item.status !== 'timeout' &&
+      item.delivery?.status !== 'partial' && item.delivery?.status !== 'conflict',
+    ).length
     const unverifiedCount = outcomes.filter(
       (item) => item.status === 'done' && item.delivery?.status === 'unverified',
     ).length
@@ -204,6 +211,7 @@ export function createDelegationTools(
           item.delivery.status === 'blocked'),
     ).length
     const noticeParts: string[] = []
+    if (timeoutCount > 0) noticeParts.push(`${timeoutCount} 个超时`)
     if (failedCount > 0) noticeParts.push(`${failedCount} 个未成功`)
     if (deliveryFailedCount > 0) noticeParts.push(`${deliveryFailedCount} 个交付失败`)
     if (conflictCount > 0) noticeParts.push(`${conflictCount} 个存在冲突或部分交付`)

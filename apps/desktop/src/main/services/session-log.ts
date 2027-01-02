@@ -1,4 +1,13 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
@@ -25,6 +34,15 @@ import {
   type Usage,
 } from '@nioma/protocol'
 import { getConfigDir } from '../config-paths'
+import {
+  applyLastRunEvent,
+  cacheFromTurns,
+  lastRunCacheMatches,
+  lastRunOfVisible,
+  readLastRunCache,
+  writeLastRunCache,
+  type LastRunCacheEntry,
+} from './session-last-run-cache'
 
 interface TurnStartEvent {
   type: 'turn/start'
@@ -650,11 +668,35 @@ export interface SessionLogStorage {
   deleteSession?(sessionId: string): void
 }
 
+function lastRunOfTurns(
+  turns: ReadonlyArray<{ id: string; status: PersistedTurnStatus }>,
+): { id: string; status: PersistedTurnStatus } | undefined {
+  const last = turns[turns.length - 1]
+  if (!last || typeof last.id !== 'string' || !last.id) return undefined
+  return { id: last.id, status: last.status }
+}
+
+function pageFromView(
+  view: SessionLogView,
+  start: number,
+  end: number = view.turns.length,
+): SessionTurnsPage {
+  return {
+    turns: view.turns.slice(start, end),
+    hasMore: start > 0,
+    branched: view.branched,
+    formatVersion: view.formatVersion,
+    damagedLines: view.damagedLines,
+  }
+}
+
 export class SessionLog {
   private readonly appendListeners = new Set<SessionLogAppendListener>()
   private readonly storage: SessionLogStorage | undefined
   /** 已落盘 turn/end 的 turnId 缓存：终态补偿重试不得重复追加同一轮结束事件。 */
   private readonly endedTurns = new Set<string>()
+  /** 启动读取时生成但尚未落盘的最后轮次缓存（延后到窗口加载后刷出，避免首屏前写 200 个文件）。 */
+  private readonly pendingLastRunCaches = new Map<string, LastRunCacheEntry>()
 
   constructor(
     private readonly sessionsDir: string = join(getConfigDir(), 'sessions'),
@@ -885,6 +927,55 @@ export class SessionLog {
     return this.readSession(sessionId, options).turns
   }
 
+  /**
+   * 启动恢复专用：返回该会话当前分支最后一条可见轮次（id 与持久化状态）。
+   *
+   * 明文存储优先读旁路 `last-run-cache.json`：日志文件未被改写时避免整份解析，
+   * 启动读取量只与轮次 id/状态有关，与历史正文字节数无关。缓存缺失、损坏、
+   * 与日志大小/mtime/inode 不一致或格式版本变化时回退原完整解析并重建。
+   * 加密存储沿用全量读取。设置 `NIOMA_LAST_RUN_CACHE=off` 可整体回退全量路径。
+   */
+  readLastRun(sessionId: string): { id: string; status: PersistedTurnStatus } | undefined {
+    if (this.storage || !this.lastRunCacheEnabled()) {
+      return lastRunOfTurns(this.readSession(sessionId).turns)
+    }
+    const path = this.pathFor(sessionId)
+    let stat: ReturnType<typeof statSync>
+    try {
+      stat = statSync(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw error
+    }
+    const cachePath = this.lastRunCachePathFor(sessionId)
+    const cached = this.pendingLastRunCaches.get(sessionId) ?? readLastRunCache(cachePath)
+    if (cached && lastRunCacheMatches(cached, stat)) {
+      const last = lastRunOfVisible(cached.visible)
+      return last ? { id: last.id, status: last.status } : undefined
+    }
+    const view = this.readSession(sessionId)
+    // O1：首次缺失缓存时只放内存，由窗口加载后的 flushLastRunCaches() 批量落盘，
+    // 避免启动窗口创建前同步写大量小文件拉长首屏时间。
+    this.pendingLastRunCaches.set(sessionId, cacheFromTurns(view.turns, stat))
+    return lastRunOfTurns(view.turns)
+  }
+
+  /** 把启动期内存中的最后轮次缓存批量写入磁盘；返回写入数量。 */
+  flushLastRunCaches(): number {
+    if (this.storage || !this.lastRunCacheEnabled() || this.pendingLastRunCaches.size === 0) return 0
+    let written = 0
+    for (const [sessionId, entry] of [...this.pendingLastRunCaches]) {
+      try {
+        writeLastRunCache(this.lastRunCachePathFor(sessionId), entry)
+        written += 1
+        this.pendingLastRunCaches.delete(sessionId)
+      } catch {
+        // 写入失败保留在内存，后续可重试或下次启动重建。
+      }
+    }
+    return written
+  }
+
   /** 异步读取会话历史（主进程 IPC 大日志路径用，不阻塞事件循环）。 */
   async readTurnsAsync(sessionId: string, options?: ReadSessionOptions): Promise<TurnRecord[]> {
     if (this.storage) return this.readTurns(sessionId, options)
@@ -914,6 +1005,41 @@ export class SessionLog {
       formatVersion: view.formatVersion,
       damagedLines: view.damagedLines,
     }
+  }
+
+  /** 异步读取最近 limit 个完整轮次（IPC 分页首载用，明文路径异步读文件）。 */
+  async readRecentTurnsAsync(
+    sessionId: string,
+    limit: number,
+    options: ReadSessionOptions = {},
+  ): Promise<SessionTurnsPage> {
+    const safeLimit = Math.max(1, Math.floor(limit))
+    if (this.storage?.readRecentTurns) {
+      return this.storage.readRecentTurns(sessionId, safeLimit, options)
+    }
+    const view = this.storage
+      ? this.readSession(sessionId, options)
+      : await readSessionLogViewAsync(this.pathFor(sessionId), options)
+    return pageFromView(view, Math.max(0, view.turns.length - safeLimit))
+  }
+
+  /** 异步读取 cursorTurnId 之前的 limit 个轮次；游标不可见返回 null。 */
+  async readTurnsBeforeAsync(
+    sessionId: string,
+    cursorTurnId: string,
+    limit: number,
+    options: ReadSessionOptions = {},
+  ): Promise<SessionTurnsPage | null> {
+    const safeLimit = Math.max(1, Math.floor(limit))
+    if (this.storage?.readTurnsBefore) {
+      return this.storage.readTurnsBefore(sessionId, cursorTurnId, safeLimit, options)
+    }
+    const view = this.storage
+      ? this.readSession(sessionId, options)
+      : await readSessionLogViewAsync(this.pathFor(sessionId), options)
+    const index = view.turns.findIndex((turn) => turn.id === cursorTurnId)
+    if (index < 0) return null
+    return pageFromView(view, Math.max(0, index - safeLimit), index)
   }
 
   /** 读取 cursorTurnId 之前的 limit 个完整轮次；游标不可见返回 null。 */
@@ -991,6 +1117,7 @@ export class SessionLog {
       mkdirSync(dirname(path), { recursive: true })
       this.ensureHeader(path)
       appendFileSync(path, `${JSON.stringify(event)}\n`, 'utf8')
+      this.updateLastRunCache(sessionId, event, path)
     }
     for (const listener of [...this.appendListeners]) {
       try {
@@ -998,6 +1125,53 @@ export class SessionLog {
       } catch {
         // 派生缓存失效通知失败不影响日志本身。
       }
+    }
+  }
+
+  private lastRunCacheEnabled(): boolean {
+    return process.env.NIOMA_LAST_RUN_CACHE !== 'off'
+  }
+
+  private lastRunCachePathFor(sessionId: string): string {
+    return join(this.sessionsDir, sessionId, 'last-run-cache.json')
+  }
+
+  /**
+   * 追加事件后增量维护最后轮次缓存。没有可用缓存时不在写入路径重建（避免
+   * 写路径整份读日志），留给下次启动读取回退完整解析时生成。任何失败都只
+   * 影响派生缓存，不能影响会话日志本身。
+   */
+  private updateLastRunCache(sessionId: string, event: SessionEvent, path: string): void {
+    try {
+      const cachePath = this.lastRunCachePathFor(sessionId)
+      const pending = this.pendingLastRunCaches.get(sessionId)
+      const cached = pending ?? readLastRunCache(cachePath)
+      if (!cached) return
+      const outcome = applyLastRunEvent(cached, event)
+      if (outcome === 'dirty') {
+        this.pendingLastRunCaches.delete(sessionId)
+        try {
+          unlinkSync(cachePath)
+        } catch {
+          // 缓存文件可能已被并发删除或替换。
+        }
+        return
+      }
+      const stat = statSync(path)
+      const next: LastRunCacheEntry = {
+        ...cached,
+        logSize: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ino: typeof stat.ino === 'number' ? stat.ino : 0,
+      }
+      if (pending) {
+        // 尚未刷盘的缓存只更新内存，等 flushLastRunCaches() 一次写入。
+        this.pendingLastRunCaches.set(sessionId, next)
+      } else {
+        writeLastRunCache(cachePath, next)
+      }
+    } catch {
+      // 派生缓存维护失败不影响日志写入；下次启动读取会自动回退重建。
     }
   }
 

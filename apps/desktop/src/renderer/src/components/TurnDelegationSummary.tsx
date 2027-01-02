@@ -37,13 +37,22 @@ function usageText(label: string, usage: DelegationUsageTotals): string {
  */
 export function describeDelegationSummary(summary: DelegationBatchSummary): DelegationDisplay {
   const { counts } = summary
-  const statusParts: string[] = [`${counts.done}/${counts.total} 完成`]
-  if (counts.failed > 0) statusParts.push(`${counts.failed} 失败`)
+  // 旧记录也可能同时标记 failed 和 partial，按交付状态展示，避免重复计数。
+  const partial = summary.children.filter((child) => child.deliveryStatus === 'partial').length
+  const conflicts = Math.max(0, counts.conflictOrPartial - partial)
+  const overlapping = summary.children.filter(
+    (child) => child.deliveryStatus === 'partial' || child.deliveryStatus === 'conflict',
+  )
+  const done = counts.done - overlapping.filter((child) => child.status === 'done').length
+  const failed = counts.failed - overlapping.filter((child) => child.status === 'failed').length
+  const statusParts: string[] = [`${done}/${counts.total} 完成`]
+  if (partial > 0) statusParts.push(`${partial} 部分交付`)
+  if (conflicts > 0) statusParts.push(`${conflicts} 冲突`)
+  if (failed > 0) statusParts.push(`${failed} 失败`)
   if (counts.cancelled > 0) statusParts.push(`${counts.cancelled} 取消`)
   if (counts.timeout > 0) statusParts.push(`${counts.timeout} 超时`)
   if (counts.verified > 0) statusParts.push(`${counts.verified} 已验证`)
   if (counts.unverified > 0) statusParts.push(`${counts.unverified} 未验证`)
-  if (counts.conflictOrPartial > 0) statusParts.push(`${counts.conflictOrPartial} 冲突/部分`)
   if (counts.blocked > 0) statusParts.push(`${counts.blocked} 阻塞`)
   if (counts.queued > 0) statusParts.push(`${counts.queued} 排队`)
 
@@ -78,9 +87,9 @@ export function describeDelegationSummary(summary: DelegationBatchSummary): Dele
   if (!summary.complete) detailLines.push('存在缺失的 usage/费用数据，未按 0 计入')
 
   const tone: DelegationDisplay['tone'] =
-    counts.failed > 0 || counts.conflictOrPartial > 0 || counts.blocked > 0
+    failed > 0 || conflicts > 0 || counts.blocked > 0
       ? 'danger'
-      : counts.unverified > 0 || !summary.complete || counts.timeout > 0 || counts.cancelled > 0
+      : partial > 0 || counts.unverified > 0 || !summary.complete || counts.timeout > 0 || counts.cancelled > 0
         ? 'warning'
         : 'info'
   return { tone, label, detail: detailLines.join('；') }

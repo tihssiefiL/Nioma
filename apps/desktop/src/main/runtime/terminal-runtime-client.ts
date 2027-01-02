@@ -75,6 +75,11 @@ export class TerminalRuntimeClient {
     return this.child !== null
   }
 
+  /** 当前终端宿主 PID（仅供诊断归因，不参与进程控制）。 */
+  getChildPid(): number | undefined {
+    return this.child?.pid
+  }
+
   async start(): Promise<void> {
     // 宿主正在停止：等旧代真正退出，再按需启动新的一代。
     if (this.stopping) await this.stopping.catch(() => undefined)

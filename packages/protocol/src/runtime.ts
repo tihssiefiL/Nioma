@@ -48,6 +48,8 @@ export type RuntimeMethod =
    * 让正在执行的旧工具调用也无法继续访问（`assertInsideGrant` 会跳过已撤销项）。
    */
   | 'revokeGrants'
+  /** 会话删除：释放该会话在运行时内的持久 shell、进程登记表与后台作业。 */
+  | 'releaseSession'
   | 'shutdown'
 
 import type { TurnDeliverable } from './deliverable'
@@ -272,6 +274,7 @@ export interface RuntimePayloadMap {
   }
   steerRun: { sessionId: string; runId: string; text: string }
   revokeGrants: { sessionId: string; grantIds: string[] }
+  releaseSession: { sessionId: string }
   cancelRun: { runId: string }
   respondTool: { runId: string; callId: string; approved: boolean }
   getState: { sessionId?: string }

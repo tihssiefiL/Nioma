@@ -1,6 +1,5 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, dialog, ipcMain } from 'electron'
 import {
   ANALYSIS_IPC,
   EXPERT_IPC,
@@ -25,6 +24,8 @@ import type { ExpertStore } from '../services/expert-store'
 import { detectProjectStack } from '../services/project-stack'
 import type { ProjectSessionStore } from '../services/project-session-store'
 import { assertWorkspaceActive, workspaceRootOf } from '../services/workspace-authorization'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs } from '../core/platform'
 
 function assertString(value: unknown, message: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(message)
@@ -48,8 +49,11 @@ export function registerAnalysisIpc(
   experts: ExpertStore,
   budget: AnalysisBudgetStore,
   projects: ProjectSessionStore,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  documentsDir: string,
 ): void {
-  ipcMain.handle(EXPERT_IPC.LIST, (): ExpertProfile[] => experts.list())
+  router.handle(EXPERT_IPC.LIST, (): ExpertProfile[] => experts.list())
 
   /**
    * 项目技术栈画像。
@@ -57,14 +61,14 @@ export function registerAnalysisIpc(
    * 只读项目根的标志文件，不递归扫描；项目不存在时抛错而不是猜一个栈。
    * 推荐阵容用它做第二路信号，避免「需求里带个页面词就推前端专家」。
    */
-  ipcMain.handle(EXPERT_IPC.PROJECT_STACK, (_event, projectId: unknown): ProjectStack => {
+  router.handle(EXPERT_IPC.PROJECT_STACK, (_event, projectId: unknown): ProjectStack => {
     const project = projects.getProject(assertString(projectId, '项目 ID 无效'))
     if (!project) throw new Error('项目不存在，请先导入项目')
     assertWorkspaceActive(project, '扫描项目技术栈')
     return detectProjectStack(workspaceRootOf(project))
   })
 
-  ipcMain.handle(EXPERT_IPC.SAVE, (_event, input: unknown): ExpertProfile => {
+  router.handle(EXPERT_IPC.SAVE, (_event, input: unknown): ExpertProfile => {
     const record = (input ?? {}) as Partial<ExpertInput>
     return experts.save({
       ...(typeof record.id === 'string' ? { id: record.id } : {}),
@@ -82,11 +86,11 @@ export function registerAnalysisIpc(
     })
   })
 
-  ipcMain.handle(EXPERT_IPC.REMOVE, (_event, id: unknown): void => {
+  router.handle(EXPERT_IPC.REMOVE, (_event, id: unknown): void => {
     experts.remove(assertString(id, '专家 ID 无效'))
   })
 
-  ipcMain.handle(ANALYSIS_IPC.CREATE, (_event, input: unknown): AnalysisCreateResult => {
+  router.handle(ANALYSIS_IPC.CREATE, (_event, input: unknown): AnalysisCreateResult => {
     const record = (input ?? {}) as Partial<AnalysisCreateInput>
     return service.create({
       projectId: assertString(record.projectId, '必须先绑定项目'),
@@ -98,11 +102,11 @@ export function registerAnalysisIpc(
     })
   })
 
-  ipcMain.handle(ANALYSIS_IPC.STATE, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.STATE, (_event, sessionId: unknown): AnalysisState => {
     return service.getState(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(ANALYSIS_IPC.ASK, async (_event, input: unknown): Promise<AnalysisState> => {
+  router.handle(ANALYSIS_IPC.ASK, async (_event, input: unknown): Promise<AnalysisState> => {
     const record = (input ?? {}) as Partial<AnalysisAskInput>
     return service.ask({
       sessionId: assertString(record.sessionId, '会话 ID 无效'),
@@ -118,21 +122,21 @@ export function registerAnalysisIpc(
     })
   })
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.DRAFT_PLAN,
     async (_event, sessionId: unknown): Promise<AnalysisState> => {
       return service.draftPlan(assertString(sessionId, '会话 ID 无效'))
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.QUESTIONS,
     async (_event, sessionId: unknown): Promise<AnalysisState> => {
       return service.askQuestions(assertString(sessionId, '会话 ID 无效'))
     },
   )
 
-  ipcMain.handle(ANALYSIS_IPC.EDIT_TASK, (_event, input: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.EDIT_TASK, (_event, input: unknown): AnalysisState => {
     const record = (input ?? {}) as Partial<AnalysisTaskEditInput>
     return service.editTask({
       sessionId: assertString(record.sessionId, '会话 ID 无效'),
@@ -142,7 +146,7 @@ export function registerAnalysisIpc(
   })
 
   /** 批量编辑：整组 patch 合成一个新版本，审批只失效一次。 */
-  ipcMain.handle(ANALYSIS_IPC.EDIT_TASKS, (_event, input: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.EDIT_TASKS, (_event, input: unknown): AnalysisState => {
     const record = (input ?? {}) as Partial<AnalysisTaskBatchEditInput>
     const edits = Array.isArray(record.edits) ? record.edits : []
     return service.editTasks({
@@ -157,13 +161,13 @@ export function registerAnalysisIpc(
     })
   })
 
-  ipcMain.handle(ANALYSIS_IPC.BUDGET, (): AnalysisBudget => budget.get())
+  router.handle(ANALYSIS_IPC.BUDGET, (): AnalysisBudget => budget.get())
 
-  ipcMain.handle(ANALYSIS_IPC.SET_BUDGET, (_event, patch: unknown): AnalysisBudget => {
+  router.handle(ANALYSIS_IPC.SET_BUDGET, (_event, patch: unknown): AnalysisBudget => {
     return budget.set((patch ?? {}) as Partial<AnalysisBudget>)
   })
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.SET_EXPERTS,
     (_event, sessionId: unknown, expertIds: unknown): AnalysisState => {
       return service.setExperts(
@@ -173,7 +177,7 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.CONTINUE_PLAN,
     async (_event, sessionId: unknown, note: unknown): Promise<AnalysisState> => {
       return service.continuePlan(
@@ -183,7 +187,7 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.APPROVE,
     (_event, sessionId: unknown, version: unknown, skippedTaskIds: unknown): AnalysisState => {
       const id = assertString(sessionId, '会话 ID 无效')
@@ -198,11 +202,11 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(ANALYSIS_IPC.REVOKE_APPROVAL, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.REVOKE_APPROVAL, (_event, sessionId: unknown): AnalysisState => {
     return service.revokeApproval(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.REQUEST_CHANGES,
     async (_event, sessionId: unknown, note: unknown): Promise<AnalysisState> => {
       return service.requestChanges(
@@ -212,11 +216,11 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(ANALYSIS_IPC.START_EXECUTION, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.START_EXECUTION, (_event, sessionId: unknown): AnalysisState => {
     return service.startExecution(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.RETRY_TASKS,
     (_event, sessionId: unknown, taskIds: unknown): AnalysisState => {
       const id = assertString(sessionId, '会话 ID 无效')
@@ -224,7 +228,7 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.RETRY_PROPOSAL,
     (_event, sessionId: unknown, expertId: unknown): Promise<AnalysisState> => {
       return service.retryProposal(
@@ -234,24 +238,24 @@ export function registerAnalysisIpc(
     },
   )
 
-  ipcMain.handle(ANALYSIS_IPC.CANCEL, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.CANCEL, (_event, sessionId: unknown): AnalysisState => {
     return service.cancel(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(ANALYSIS_IPC.PAUSE, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.PAUSE, (_event, sessionId: unknown): AnalysisState => {
     return service.pause(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(ANALYSIS_IPC.RESUME, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.RESUME, (_event, sessionId: unknown): AnalysisState => {
     return service.resume(assertString(sessionId, '会话 ID 无效'))
   })
 
-  ipcMain.handle(ANALYSIS_IPC.ACCEPT_VERIFICATION, (_event, sessionId: unknown): AnalysisState => {
+  router.handle(ANALYSIS_IPC.ACCEPT_VERIFICATION, (_event, sessionId: unknown): AnalysisState => {
     return service.acceptVerification(assertString(sessionId, '会话 ID 无效'))
   })
 
   // 导出与手动保存走同一套系统对话框：本地生成，不上传。
-  ipcMain.handle(
+  router.handle(
     ANALYSIS_IPC.EXPORT,
     async (_event, sessionId: unknown): Promise<SessionExportResult> => {
       const id = assertString(sessionId, '会话 ID 无效')
@@ -260,9 +264,9 @@ export function registerAnalysisIpc(
       const name = (state.requirement.replace(/\s+/g, ' ').trim() || '需求分析')
         .replace(/[\\/:*?"<>|]/g, '-')
         .slice(0, 60)
-      const { canceled, filePath } = await dialog.showSaveDialog({
+      const { canceled, filePath } = await dialogs.showSaveDialog({
         title: '导出实施计划',
-        defaultPath: join(app.getPath('documents'), `${name}.md`),
+        defaultPath: join(documentsDir, `${name}.md`),
         filters: [{ name: 'Markdown', extensions: ['md'] }],
       })
       if (canceled || !filePath) return { saved: false }

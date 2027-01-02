@@ -1,0 +1,96 @@
+import { BrowserWindow } from 'electron'
+import { describeError, type WebSearchResult } from '@nioma/protocol'
+import {
+  DEFAULT_MAX_RESULTS,
+  EXTRACT_SCRIPT,
+  SEARCH_TIMEOUT_MS,
+  USER_AGENT,
+  buildSearchUrl,
+  normalizeResults,
+} from '../services/web-search'
+
+/** Serialize searches: only one hidden window at a time. */
+let queue: Promise<unknown> = Promise.resolve()
+
+/**
+ * Search the web with a hidden BrowserWindow (main-process only capability;
+ * the runtime reaches this through the HostRequest reverse RPC).
+ * Best-effort MVP: if Bing shows a captcha/consent wall we surface an error
+ * instead of pretending to have results.
+ */
+export function webSearch(query: string, maxResults = DEFAULT_MAX_RESULTS): Promise<WebSearchResult[]> {
+  const task = queue.then(() => searchOnce(query, maxResults))
+  // Keep the chain alive even when a search fails.
+  queue = task.catch(() => undefined)
+  return task
+}
+
+async function searchOnce(query: string, maxResults: number): Promise<WebSearchResult[]> {
+  const trimmed = query.trim()
+  if (!trimmed) throw new Error(describeError('SEARCH_EMPTY_QUERY'))
+
+  const win = new BrowserWindow({
+    show: false,
+    width: 1280,
+    height: 900,
+    webPreferences: {
+      sandbox: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  })
+
+  try {
+    win.webContents.setUserAgent(USER_AGENT)
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+    await loadWithTimeout(win, buildSearchUrl(trimmed))
+
+    const raw: unknown = await win.webContents.executeJavaScript(EXTRACT_SCRIPT, true)
+    const results = normalizeResults(raw, Math.max(1, Math.min(maxResults, 20)))
+    if (results.length === 0) {
+      throw new Error(describeError('SEARCH_EMPTY'))
+    }
+    return results
+  } finally {
+    if (!win.isDestroyed()) win.destroy()
+  }
+}
+
+function loadWithTimeout(win: BrowserWindow, url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error(describeError('SEARCH_TIMEOUT')))
+    }, SEARCH_TIMEOUT_MS)
+
+    const onFinish = () => {
+      cleanup()
+      resolve()
+    }
+    const onFail = (
+      _event: unknown,
+      code: number,
+      description: string,
+      _url: string,
+      isMainFrame: boolean,
+    ) => {
+      // Ignore subresource failures and aborted loads (redirect churn).
+      if (!isMainFrame || code === -3) return
+      cleanup()
+      reject(new Error(describeError('SEARCH_FAILED', `${code} ${description}`)))
+    }
+    const cleanup = () => {
+      clearTimeout(timer)
+      win.webContents.removeListener('did-finish-load', onFinish)
+      win.webContents.removeListener('did-fail-load', onFail)
+    }
+
+    win.webContents.once('did-finish-load', onFinish)
+    win.webContents.once('did-fail-load', onFail)
+    void win.loadURL(url).catch((error: unknown) => {
+      cleanup()
+      reject(new Error(describeError('SEARCH_FAILED', error instanceof Error ? error.message : String(error))))
+    })
+  })
+}

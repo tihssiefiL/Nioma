@@ -388,7 +388,7 @@ export type DelegationStatus = 'done' | 'failed' | 'stopped' | 'timeout' | 'bloc
  * Default whole-batch deadline. Shared so the runtime's host-call timeout and
  * the host's own cancellation deadline cannot drift apart.
  */
-export const DELEGATION_DEFAULT_TIMEOUT_MS = 10 * 60_000
+export const DELEGATION_DEFAULT_TIMEOUT_MS = 60 * 60_000
 
 /**
  * What the parent's tool call receives for one child.

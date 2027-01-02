@@ -15,17 +15,23 @@ export interface LastRunInfo {
 export function hydrateLastRuns(input: {
   sessionIds: Iterable<string>
   readTurns: (sessionId: string) => Array<Pick<LastRunInfo, 'id' | 'status'>>
+  /**
+   * 可选快速路径：直接返回会话最后一条可见轮次。提供时优先使用，
+   * 由实现方在缓存失效时自行回退完整解析（例如 SessionLog.readLastRun）。
+   */
+  readLastRun?: (sessionId: string) => Pick<LastRunInfo, 'id' | 'status'> | undefined
 }): Map<string, LastRunInfo> {
   const result = new Map<string, LastRunInfo>()
   for (const sessionId of input.sessionIds) {
-    let turns: Array<Pick<LastRunInfo, 'id' | 'status'>>
+    let last: Pick<LastRunInfo, 'id' | 'status'> | undefined
     try {
-      turns = input.readTurns(sessionId)
+      last = input.readLastRun
+        ? input.readLastRun(sessionId)
+        : input.readTurns(sessionId).slice(-1)[0]
     } catch {
       // 单个会话日志不可读不影响其他会话的恢复。
       continue
     }
-    const last = turns[turns.length - 1]
     if (last && typeof last.id === 'string' && last.id) {
       result.set(sessionId, { id: last.id, status: last.status })
     }

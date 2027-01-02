@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { validateSplit } from './git-split'
-import { existsSync, mkdtempSync, realpathSync, rmSync, rmdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, rmdirSync, statSync } from 'node:fs'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import { describeError, GIT_FETCH_ARGS, GIT_PULL_FLAGS, gitStatusArgs } from '@nioma/protocol'
 import type {
@@ -460,6 +460,39 @@ function looksBinary(buffer: Buffer): boolean {
   return sample.includes(0)
 }
 
+/** 只读文件头部至多 maxBytes 字节，避免未跟踪大文件整份读入内存。 */
+function readPrefixSync(path: string, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0)
+  const fd = openSync(path, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(maxBytes)
+    let offset = 0
+    while (offset < maxBytes) {
+      const count = readSync(fd, buffer, offset, maxBytes - offset, null)
+      if (count <= 0) break
+      offset += count
+    }
+    return offset === maxBytes ? buffer : buffer.subarray(0, offset)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** 字节截断可能落在 UTF-8 多字节字符中间：丢弃尾部不完整序列。 */
+function trimIncompleteUtf8Tail(buffer: Buffer): Buffer {
+  if (buffer.length === 0) return buffer
+  let lead = buffer.length - 1
+  let continuation = 0
+  while (lead >= 0 && continuation < 3 && (buffer[lead]! & 0xc0) === 0x80) {
+    lead -= 1
+    continuation += 1
+  }
+  if (lead < 0) return buffer
+  const byte = buffer[lead]!
+  const expected = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1
+  return buffer.length - lead < expected ? buffer.subarray(0, lead) : buffer
+}
+
 // 只拆分普通文件的单文件文本补丁，避免把模式、重命名或创建/删除语义带进单段。
 function textHunks(patch: string): string[] | null {
   if (patch.includes('\uFFFD') || patch.includes('\0')) return null
@@ -649,8 +682,11 @@ export class GitService {
   private synthesizeUntracked(projectRoot: string, path: string): GitFileDiff {
     const absolute = join(projectRoot, path)
     let buffer: Buffer
+    let truncated: boolean
     try {
-      buffer = readFileSync(absolute)
+      const stat = statSync(absolute)
+      truncated = stat.size > MAX_UNTRACKED_BYTES
+      buffer = readPrefixSync(absolute, Math.min(stat.size, MAX_UNTRACKED_BYTES))
     } catch {
       return { path, staged: false, patch: '', truncated: false, binary: false, additions: 0, deletions: 0 }
     }
@@ -665,8 +701,7 @@ export class GitService {
         deletions: 0,
       }
     }
-    const truncated = buffer.length > MAX_UNTRACKED_BYTES
-    const text = buffer.subarray(0, MAX_UNTRACKED_BYTES).toString('utf8')
+    const text = (truncated ? trimIncompleteUtf8Tail(buffer) : buffer).toString('utf8')
     const lines = text.split('\n')
     if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
     const body = lines.map((line) => `+${line}`).join('\n')

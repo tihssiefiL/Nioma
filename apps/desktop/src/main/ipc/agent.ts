@@ -1,4 +1,3 @@
-import { app, ipcMain } from 'electron'
 import {
   AGENT_IPC,
   inTaskCenterScope,
@@ -20,6 +19,7 @@ import type {
   RuntimeEvent,
   RuntimeEventPollResult,
 } from '@nioma/protocol'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
 import type { AgentRuntimeClient } from '../runtime/agent-runtime-client'
 import { projectGrants, deriveSessionTitle, ProjectSessionStore } from '../services/project-session-store'
 import {
@@ -124,6 +124,8 @@ export function registerAgentIpc(
   interactions: InteractionBroker,
   attachmentService: AttachmentService,
   referenceService: ReferenceService,
+  router: CoreIpcRouter,
+  isPackaged: boolean,
   todoStore?: ProjectTodoStore,
   mcpStore?: McpStore,
   taskStore?: SessionTaskStore,
@@ -162,6 +164,9 @@ export function registerAgentIpc(
   /** 会话当前是否有运行中的轮次：继续任务期间禁止重复启动。 */
   sessionRunning?: (sessionId: string) => boolean,
 ) {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
   /**
    * Snapshot the session's MCP choice into the run plan. `off`, chat mode and a
    * catalog with no enabled server all collapse to「注册零个服务器」, so the
@@ -201,14 +206,14 @@ export function registerAgentIpc(
     todoStore.migrateSession(sessionId, projectId)
     return todoStore.list(projectId)
   }
-  ipcMain.handle(AGENT_IPC.JOBS, (_event, projectId: unknown) => {
+  handle(AGENT_IPC.JOBS, (_event, projectId: unknown) => {
     if (projectId !== null && (typeof projectId !== 'string' || !projectId || !store.getProject(projectId))) {
       throw new Error('项目不存在')
     }
     const sessions = projectId === null ? store.listAllSessions() : store.listSessions(projectId)
     return runtime.listJobs(sessions.filter(s => inTaskCenterScope(s, projectId)).map(s => s.id))
   })
-  ipcMain.handle(AGENT_IPC.CANCEL_JOB, (_event, projectId: unknown, sessionId: unknown, id: unknown) => {
+  handle(AGENT_IPC.CANCEL_JOB, (_event, projectId: unknown, sessionId: unknown, id: unknown) => {
     const session = typeof sessionId === 'string' && sessionId && store.getSession(sessionId)
     if (!session || typeof id !== 'string' || !id ||
         (projectId !== null && (typeof projectId !== 'string' || !projectId || !store.getProject(projectId))) ||
@@ -217,7 +222,7 @@ export function registerAgentIpc(
     }
     return runtime.cancelJob(session.id, id)
   })
-  ipcMain.handle(AGENT_IPC.STEER, async (_event, id: unknown, run: unknown, text: unknown) => {
+  handle(AGENT_IPC.STEER, async (_event, id: unknown, run: unknown, text: unknown) => {
     const session = typeof id === 'string' && store.getSession(id)
     if (!session || childSendBlockReason(session) || typeof run !== 'string' ||
         typeof text !== 'string' || !text.trim() || text.length > 16000) {
@@ -656,9 +661,9 @@ export function registerAgentIpc(
 
     return result
   }
-  ipcMain.handle(AGENT_IPC.SEND, send)
+  handle(AGENT_IPC.SEND, send)
 
-  ipcMain.handle(AGENT_IPC.STOP, async (_event, sessionId?: unknown) => {
+  handle(AGENT_IPC.STOP, async (_event, sessionId?: unknown) => {
     // A pending approval/question belongs to the run being stopped: resolve it
     // instead of leaving the runtime blocked on a dialog the user dismissed.
     const target = typeof sessionId === 'string' && sessionId ? sessionId : undefined
@@ -685,13 +690,13 @@ export function registerAgentIpc(
     interactions.cancelRun(runId)
     await onRunStopped?.(runId)
   })
-  ipcMain.handle(AGENT_IPC.PENDING, () => interactions.listPending())
+  handle(AGENT_IPC.PENDING, () => interactions.listPending())
   // 本会话授权列表：用户事后要能看见“还默认允许了什么”，并逐条撤回。
-  ipcMain.handle(AGENT_IPC.GRANTS, (_event, sessionId: unknown) => {
+  handle(AGENT_IPC.GRANTS, (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     return interactions.listGrants(sessionId)
   })
-  ipcMain.handle(
+  handle(
     AGENT_IPC.REVOKE_GRANT,
     (_event, sessionId: unknown, signature: unknown): boolean => {
       if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -701,7 +706,7 @@ export function registerAgentIpc(
   )
   // 完全自动模式：只影响“问不问”，不扩大 WorkspaceGrant。返回开关后的状态，
   // 渲染层据此直接更新输入框上的标记，不用再回来读一次授权清单。
-  ipcMain.handle(
+  handle(
     AGENT_IPC.SET_AUTO_MODE,
     (_event, sessionId: unknown, enabled: unknown): boolean => {
       if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
@@ -711,20 +716,20 @@ export function registerAgentIpc(
       return next
     },
   )
-  ipcMain.handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
+  handle(AGENT_IPC.RESPOND, (_event, interactionId: unknown, payload: unknown) => {
     if (typeof interactionId !== 'string' || !interactionId) {
       throw new Error('交互 ID 无效')
     }
     return interactions.respond(interactionId, payload)
   })
   // 声明当前展示的交互：主进程据此只对这一条计时，未展示的排队项不消耗时间。
-  ipcMain.handle(AGENT_IPC.ACTIVATE, (_event, interactionId: unknown) => {
+  handle(AGENT_IPC.ACTIVATE, (_event, interactionId: unknown) => {
     if (typeof interactionId !== 'string' || !interactionId) {
       throw new Error('交互 ID 无效')
     }
     return interactions.activate(interactionId)
   })
-  ipcMain.handle(
+  handle(
     AGENT_IPC.POLL,
     async (_event, ackBatchId: unknown, clientId: unknown): Promise<RuntimeEventPollResult> => {
       const ack = typeof ackBatchId === 'number' && Number.isSafeInteger(ackBatchId) && ackBatchId >= 0
@@ -753,11 +758,12 @@ export function registerAgentIpc(
     if (!start) return
     queueEvent(buildRunSnapshot(sessionId, start, live))
   }
-  ipcMain.handle(AGENT_IPC.RECOVER, recover)
+  handle(AGENT_IPC.RECOVER, recover)
 
-  if (process.env.NIOMA_DEV === '1' && !app.isPackaged) {
-    ipcMain.handle(AGENT_IPC.PROMPT_INSPECT, (event, sessionId: unknown, runId: unknown, index?: number) => {
-      if (event.senderFrame !== event.sender.mainFrame || typeof sessionId !== 'string' ||
+  if (process.env.NIOMA_DEV === '1' && !isPackaged) {
+    handle(AGENT_IPC.PROMPT_INSPECT, (event, sessionId: unknown, runId: unknown, index?: number) => {
+      const ev = event as { senderFrame?: unknown; sender?: { mainFrame?: unknown } } | null
+      if (!ev?.sender || ev.senderFrame !== ev.sender.mainFrame || typeof sessionId !== 'string' ||
           !store.getSession(sessionId) || typeof runId !== 'string' || !runId ||
           (index !== undefined && !Number.isSafeInteger(index))) return { requests: [] }
       return runtime.inspectPrompt({ sessionId, runId, index })
@@ -765,7 +771,7 @@ export function registerAgentIpc(
   }
 
   // Context ring under the composer: read-only, no model call.
-  ipcMain.handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {
+  handle(AGENT_IPC.CONTEXT, (_event, sessionId: unknown) => {
     const target = resolveSessionTarget(service, store, sessionId)
     // resolveSessionTarget 在待重新绑定项目上不返回 cwd；此处仍允许读取内部上下文占用。
     return runtime.getContext({
@@ -777,7 +783,7 @@ export function registerAgentIpc(
 
   // Manual compaction: the runtime answers immediately and reports the
   // summary outcome through a context.compacted event.
-  ipcMain.handle(AGENT_IPC.COMPACT, (_event, sessionId: unknown) => {
+  handle(AGENT_IPC.COMPACT, (_event, sessionId: unknown) => {
     const target = resolveSessionTarget(service, store, sessionId)
     const bound = store.getSession(target.sessionId)
     const project = bound?.mode === 'agent' ? store.getProject(bound.projectId) : undefined
@@ -810,7 +816,7 @@ export function registerAgentIpc(
       ...(blockedReason ? { blockedReason } : {}),
     }
   }
-  ipcMain.handle(AGENT_IPC.RECOVERY_STATE, (_event, sessionId: unknown) => {
+  handle(AGENT_IPC.RECOVERY_STATE, (_event, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('会话 ID 无效')
     return readRecoveryState(sessionId)
   })
@@ -874,7 +880,7 @@ export function registerAgentIpc(
       continuingSessions.delete(sessionId)
     }
   }
-  ipcMain.handle(AGENT_IPC.CONTINUE, (_event, input: unknown) => {
+  handle(AGENT_IPC.CONTINUE, (_event, input: unknown) => {
     if (!input || typeof input !== 'object') throw new Error('继续任务参数无效')
     const record = input as { sessionId?: unknown; turnId?: unknown }
     if (typeof record.sessionId !== 'string' || !record.sessionId) throw new Error('会话 ID 无效')

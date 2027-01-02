@@ -11,6 +11,31 @@ import type { SessionDescriptor } from '../session-search-core'
  * - 状态推送（`type: 'status'`）不带 id，节流后只在统计变化时发送。
  */
 
+export interface WorkerDiagnostics {
+  /** worker 线程 isolate 堆（字节）。 */
+  heapUsed: number
+  heapTotal: number
+  /** 进程级参考值（字节），在 worker 线程读取。 */
+  external: number
+  arrayBuffers: number
+  rss: number
+  sqlitePages?: number
+  sqlitePageSize?: number
+  sqliteCachePages?: number
+}
+
+export function isWorkerDiagnostics(value: unknown): value is WorkerDiagnostics {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (!['heapUsed', 'heapTotal', 'external', 'arrayBuffers', 'rss'].every(
+    (key) => typeof record[key] === 'number' && Number.isFinite(record[key]) && (record[key] as number) >= 0,
+  )) return false
+  return ['sqlitePages', 'sqlitePageSize', 'sqliteCachePages'].every((key) => {
+    const value = record[key]
+    return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+  })
+}
+
 export interface QueryOptions {
   limit?: number
   perSessionLimit?: number
@@ -35,6 +60,8 @@ export interface InitRequest {
   keyId: string
   sessionsDir: string
   ledgerPath: string
+  /** 可选：覆盖引擎默认批预算（会话数 / 文本字节 / 单批耗时）。 */
+  batchLimits?: { maxSessions?: number; maxTextBytes?: number; maxDurationMs?: number }
   /**
    * 会话来源（第十九轮）：缺省读取明文 events.jsonl；加密模式由 worker 只读
    * 打开加密日志，不落盘明文副本，也不接收业务主密钥。
@@ -52,8 +79,9 @@ export type MainToWorker =
   | { id: number; type: 'rebuild'; key?: Uint8Array; keyId?: string }
   | { id: number; type: 'shutdown' }
   | { id: number; type: 'status' }
+  | { id: number; type: 'diagnostics' }
 
-export type WorkerResult = SessionSearchResult | UsageSummary | SearchIndexStats | null
+export type WorkerResult = SessionSearchResult | UsageSummary | SearchIndexStats | WorkerDiagnostics | null
 
 export type WorkerToMain =
   | { id: number; ok: true; result?: WorkerResult }

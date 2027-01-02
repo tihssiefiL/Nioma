@@ -177,3 +177,41 @@ function setupRoot(_storage: unknown): string {
   if (!root) throw new Error('storage root missing')
   return root
 }
+
+
+it('可选文本追加批量缓冲：默认立即落盘，开启后 flush/读取前合并整份写入（O6 保守优化）', () => {
+  const prev = process.env.NIOMA_PROTECTED_TEXT_BATCH_MS
+  try {
+    delete process.env.NIOMA_PROTECTED_TEXT_BATCH_MS
+    const immediate = setup()
+    immediate.storage.appendText('logs/a.jsonl', 'one\n')
+    // 默认（未开启批量）：appendText 立即生成密文文件。
+    expect(readdirSync(join(immediate.rootDir, 'files', 'logs'))).toContain('a.jsonl')
+
+    process.env.NIOMA_PROTECTED_TEXT_BATCH_MS = '5000'
+    const rootDir = tempDir()
+    const keyring = new MockSystemKeyring('pfs-batch', randomBytes(32))
+    const provider = new FileKeyProvider({ dataDir: join(rootDir, 'keys'), keyring, namespace: 'pfs-batch' })
+    createInitialStorageState({ rootDir, installationId: provider.instanceId, now: () => 1_700_000_000_000 })
+    const storage = createEncryptedFileStorage({
+      rootDir,
+      dir: join(rootDir, 'files'),
+      provider,
+      purpose: 'pfs-batch-test',
+    })
+    storage.appendText('logs/b.jsonl', 'line-1\n')
+    storage.appendText('logs/b.jsonl', 'line-2\n')
+    // 批量缓冲期间尚未落盘。
+    expect(existsSync(join(rootDir, 'files', 'logs', 'b.jsonl'))).toBe(false)
+    storage.flushTextAppends?.()
+    expect(existsSync(join(rootDir, 'files', 'logs', 'b.jsonl'))).toBe(true)
+    expect(storage.readTextOrNull('logs/b.jsonl')).toBe('line-1\nline-2\n')
+
+    // 读取前自动刷出同一文件的缓冲，保证 read-your-writes。
+    storage.appendText('logs/b.jsonl', 'line-3\n')
+    expect(storage.readTextOrNull('logs/b.jsonl')).toBe('line-1\nline-2\nline-3\n')
+  } finally {
+    if (prev === undefined) delete process.env.NIOMA_PROTECTED_TEXT_BATCH_MS
+    else process.env.NIOMA_PROTECTED_TEXT_BATCH_MS = prev
+  }
+})

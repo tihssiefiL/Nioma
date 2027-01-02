@@ -1393,3 +1393,43 @@ it('shows an MCP follow-up once in an open conversation', () => {
   ])
   expect(applyEvent(next, followUp).messages).toHaveLength(4)
 })
+
+describe('分页历史（O12）', () => {
+  it('applyHistoryPage 首屏只装载当前页并记录 hasMore', async () => {
+    const { applyHistoryPage } = await import('./chat-reducer')
+    const turns = [turn('t-1'), turn('t-2')]
+    const state = applyHistoryPage(createSessionChat(), turns, true)
+    expect(state.loaded).toBe(true)
+    expect(state.historyHasMore).toBe(true)
+    expect(state.messages.map((m) => m.turnId)).toEqual(['t-1', 't-1', 't-2', 't-2'])
+    expect(state.turnId).toBe('t-2')
+  })
+
+  it('prependHistoryPage 向前插入更早轮次并按 turnId 去重，不修改入参', async () => {
+    const { applyHistoryPage, prependHistoryPage } = await import('./chat-reducer')
+    const base = applyHistoryPage(createSessionChat(), [turn('t-2'), turn('t-3')], true)
+    const snapshot = base.messages.slice()
+    const next = prependHistoryPage(base, [turn('t-1'), turn('t-2')], false)
+    expect(next.historyHasMore).toBe(false)
+    expect(next.messages.map((m) => `${m.turnId}:${m.role}`)).toEqual([
+      't-1:user',
+      't-1:assistant',
+      't-2:user',
+      't-2:assistant',
+      't-3:user',
+      't-3:assistant',
+    ])
+    // 最新轮次元数据不因向前翻页回退。
+    expect(next.turnId).toBe('t-3')
+    expect(base.messages).toEqual(snapshot)
+    expect(base.historyHasMore).toBe(true)
+  })
+
+  it('完整历史合并会清除 hasMore 标记并按顺序重建', async () => {
+    const { applyHistoryPage, mergeFullHistory } = await import('./chat-reducer')
+    const paged = applyHistoryPage(createSessionChat(), [turn('t-2')], true)
+    const full = mergeFullHistory(paged, [turn('t-1'), turn('t-2'), turn('t-3')])
+    expect(full.historyHasMore).toBe(false)
+    expect(full.messages.map((m) => m.turnId).filter((v, i, a) => i === 0 || v !== a[i - 1])).toEqual(['t-1', 't-2', 't-3'])
+  })
+})

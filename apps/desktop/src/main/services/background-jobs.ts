@@ -236,6 +236,18 @@ export class BackgroundJobs {
     }
   }
 
+  /** 取消指定会话仍在运行的后台作业（会话删除时清理），返回被取消的数量。 */
+  cancelSession(sessionId: string): number {
+    let cancelled = 0
+    for (const entry of this.jobs.values()) {
+      if (entry.snapshot.sessionId !== sessionId || entry.settled) continue
+      entry.controller.abort()
+      this.settle(entry, 'cancelled')
+      cancelled += 1
+    }
+    return cancelled
+  }
+
   /**
    * 取作业并校验归属。
    *

@@ -4,7 +4,6 @@
  *
  * 与终端 IPC 一样校验来源：只接受主窗口主框架，iframe 与页面预览一律拒绝。
  */
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import {
   SERVICES_IPC,
   type ServiceStopInput,
@@ -12,22 +11,23 @@ import {
   type ServicesSnapshot,
 } from '@nioma/protocol'
 import type { ServiceScanner } from '../services/service-registry'
+import type { CoreIpcHandler, CoreIpcRouter } from '../core/ipc-router'
 
-function isTrustedEvent(event: IpcMainInvokeEvent): boolean {
-  const frame = event.senderFrame
-  if (!frame || frame.parent !== null) return false
-  if (!BrowserWindow.fromWebContents(event.sender)) return false
-  const devUrl = process.env.ELECTRON_RENDERER_URL
-  const url = frame.url
-  return devUrl ? url.startsWith(devUrl) : url.startsWith('file://')
-}
+export type ServicesEventTrust = (event: unknown) => boolean
 
-export function registerServicesIpc(scanner: ServiceScanner): void {
-  ipcMain.handle(SERVICES_IPC.LIST, (event): ServicesSnapshot => {
+export function registerServicesIpc(
+  scanner: ServiceScanner,
+  router: CoreIpcRouter,
+  isTrustedEvent: ServicesEventTrust,
+): void {
+  const handle = (channel: string, handler: (...args: any[]) => unknown): void => {
+    router.handle(channel, handler as CoreIpcHandler)
+  }
+  handle(SERVICES_IPC.LIST, (event): ServicesSnapshot => {
     if (!isTrustedEvent(event)) throw new Error('无权调用服务列表接口')
     return scanner.list(true)
   })
-  ipcMain.handle(SERVICES_IPC.STOP, async (event, input: ServiceStopInput): Promise<ServiceStopResult> => {
+  handle(SERVICES_IPC.STOP, async (event, input: ServiceStopInput): Promise<ServiceStopResult> => {
     if (!isTrustedEvent(event)) throw new Error('无权停止服务')
     return scanner.stop(input)
   })

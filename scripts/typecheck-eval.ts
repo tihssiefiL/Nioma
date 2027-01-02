@@ -26,7 +26,7 @@ const CRITICAL_CODES = new Set([
   1375, // Top-level await in non-module
   2300, // Duplicate identifier
 ])
-const OWN_FILE_PATTERN = /scripts\/lib\/agent-eval\/(?:round23\/round23\.9-[^/]+|round24\.3(?:\.[0-9]+)?\/[^/]+)\.ts$/
+const OWN_FILE_PATTERN = /(?:scripts\/lib\/agent-eval\/(?:round23\/round23\.9-[^/]+|round24\.3(?:\.[0-9]+)?\/[^/]+|round24\.4\.1\/[^/]+)|scripts\/eval-round24\.4\.(?:1|1\.1|2))\.ts$/
 
 const configPath = resolve('scripts/tsconfig.eval.json')
 const configFile = ts.readConfigFile(configPath, ts.sys.readFile)

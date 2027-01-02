@@ -8,6 +8,7 @@ import { CREDENTIAL_KEY_REGISTRY_FILE } from '../storage/credential-store'
 import { INDEX_KEY_ENTRY, SearchIndexKeyStore } from '../storage/search-index-key'
 import {
   SearchIndexService,
+  searchIndexBatchLimitsFromEnv,
   type SearchIndexServiceOptions,
   type SearchIndexWorkerPort,
 } from './search-index-service'
@@ -1046,6 +1047,102 @@ describe('SearchIndexService · 超时与错误回退（脚本化 worker）', ()
     await service.stop()
   })
 
+  it('startOnDemand 未主动启动时不创建 worker，首次搜索才按需拉起并回退本次扫描', async () => {
+    const h = createHarness()
+    buildSimpleFixture(h)
+    const protection = createProtection()
+    const workers: ManualWorker[] = []
+    const service = new SearchIndexService({
+      protection: protection.adapter,
+      platform: 'darwin',
+      keyDir: h.dir,
+      dbPath: h.dbPath,
+      sessionsDir: h.sessionsDir,
+      ledgerPath: h.ledgerPath,
+      sessionIds: () => h.store.listAllSessions().map((session) => session.id),
+      workerPath: '/virtual/search-index-worker.js',
+      workerFactory: () => {
+        const worker = new ManualWorker()
+        workers.push(worker)
+        return worker
+      },
+      startOnDemand: true,
+      batchLimits: { maxSessions: 7, maxTextBytes: 2048, maxDurationMs: 50 },
+    })
+    expect(workers).toHaveLength(0)
+
+    const fallback = await service.search({ query: '数据库迁移', options: {}, sessions: descriptorsFor(h) })
+    expect(fallback).toBeNull()
+    await waitFor(() => workers.length === 1 && workers[0]!.find('init') !== undefined, 2000, 'on-demand init')
+    const init = workers[0]!.find('init')!
+    expect(init.batchLimits).toEqual({ maxSessions: 7, maxTextBytes: 2048, maxDurationMs: 50 })
+    workers[0]!.respond({ id: init.id, ok: true, result: EMPTY_STATS })
+    await waitFor(() => service.status().state === 'ready', 2000, 'on-demand ready')
+    await service.stop()
+  })
+
+  it('searchIndexBatchLimitsFromEnv 解析批预算覆盖并拒绝非法值', () => {
+    expect(searchIndexBatchLimitsFromEnv({})).toBeUndefined()
+    expect(
+      searchIndexBatchLimitsFromEnv({
+        NIOMA_SEARCH_INDEX_BATCH_SESSIONS: '25',
+        NIOMA_SEARCH_INDEX_BATCH_BYTES: '1048576',
+        NIOMA_SEARCH_INDEX_BATCH_MS: '40',
+      }),
+    ).toEqual({ maxSessions: 25, maxTextBytes: 1048576, maxDurationMs: 40 })
+    expect(
+      searchIndexBatchLimitsFromEnv({
+        NIOMA_SEARCH_INDEX_BATCH_SESSIONS: '0',
+        NIOMA_SEARCH_INDEX_BATCH_BYTES: 'abc',
+        NIOMA_SEARCH_INDEX_BATCH_MS: '-5',
+      }),
+    ).toBeUndefined()
+  })
+
+  it('空闲超时后关闭 worker 释放内存，下次查询按需重新拉起', async () => {
+    const fixture = createServiceFixture()
+    const { h } = fixture
+    buildSimpleFixture(h)
+    const service = fixture.createService({ idleTimeoutMs: 40 })
+    service.start()
+    await waitFor(
+      () => service.status().state === 'ready' && service.status().indexedSessions === 2,
+      5000,
+      'initial index before idle',
+    )
+    expect(fixture.workers).toHaveLength(1)
+    await waitFor(() => service.status().state === 'disabled', 3000, 'idle stop')
+    expect(service.status().indexedSessions).toBe(0)
+
+    // 空闲关闭后的下一次查询自动重新拉起 worker（本次仍回退扫描返回 null）。
+    const fallback = await service.search({
+      query: '数据库迁移',
+      options: {},
+      sessions: descriptorsFor(h),
+    })
+    expect(fallback).toBeNull()
+    await waitFor(() => fixture.workers.length === 2, 3000, 'restart on demand after idle')
+    await waitFor(() => service.status().state === 'ready', 3000, 'ready after idle restart')
+    await service.stop()
+  })
+
+  it('idleTimeoutMs=0 时空闲不关闭 worker（回退常驻）', async () => {
+    const fixture = createServiceFixture()
+    const { h } = fixture
+    buildSimpleFixture(h)
+    const service = fixture.createService({ idleTimeoutMs: 0 })
+    service.start()
+    await waitFor(
+      () => service.status().state === 'ready' && service.status().indexedSessions === 2,
+      5000,
+      'initial index',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(service.status().state).toBe('ready')
+    expect(fixture.workers).toHaveLength(1)
+    await service.stop()
+  })
+
   it('maps a worker crash to WORKER_EXITED and restarts with sync replay', async () => {
     const h = createHarness()
     buildSimpleFixture(h)
@@ -1083,5 +1180,46 @@ describe('SearchIndexService · 超时与错误回退（脚本化 worker）', ()
     await waitFor(() => workers[1]!.find('sync') !== undefined, 2000, 'sync replay after restart')
     expect(workers[1]!.find('sync')!.sessions.length).toBe(2)
     await service.stop()
+  })
+})
+
+describe('SearchIndexService.diagnostics（纯数字诊断）', () => {
+  it('返回状态、worker 活动标记与索引库文件大小，不打开数据库', async () => {
+    const fixture = createServiceFixture()
+    const { h } = fixture
+    buildSimpleFixture(h)
+    const service = fixture.createService()
+    expect(service.diagnostics()).toMatchObject({ state: 'disabled', active: false, indexedSessions: 0 })
+    service.start()
+    await waitFor(
+      () => service.status().state === 'ready' && service.status().indexedSessions === 2,
+      5000,
+      'index ready for diagnostics',
+    )
+    const diag = service.diagnostics()
+    expect(diag).toMatchObject({ state: 'ready', active: true, indexedSessions: 2, pendingJobs: 0 })
+    expect(diag.dbBytes).toBeGreaterThan(0)
+    await service.stop()
+  })
+})
+
+describe('SearchIndexService.collectWorkerDiagnostics', () => {
+  it('worker 已启动时返回 isolate 堆/内存自报；未启动返回 undefined', async () => {
+    const fixture = createServiceFixture()
+    const { h } = fixture
+    buildSimpleFixture(h)
+    const service = fixture.createService()
+    expect(await service.collectWorkerDiagnostics()).toBeUndefined()
+    service.start()
+    await waitFor(() => service.status().state === 'ready', 5000, 'worker ready')
+    const diag = await service.collectWorkerDiagnostics()
+    expect(diag).toBeDefined()
+    expect(diag!.heapUsed).toBeGreaterThan(0)
+    expect(diag!.heapTotal).toBeGreaterThanOrEqual(diag!.heapUsed)
+    expect(diag!.rss).toBeGreaterThan(0)
+    expect(diag!.sqlitePages).toBeGreaterThan(0)
+    expect(diag!.sqlitePageSize).toBeGreaterThan(0)
+    await service.stop()
+    expect(await service.collectWorkerDiagnostics()).toBeUndefined()
   })
 })

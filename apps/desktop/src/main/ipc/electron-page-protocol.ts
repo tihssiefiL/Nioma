@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
  */
 
 import { net, protocol, type Session } from 'electron'
-import { PAGE_SCHEME, lookupPageToken, resolvePageRequestPath } from './page-local'
+import { PAGE_SCHEME, lookupPageToken, resolvePageRequestPath } from '../services/page-local'
 
 const installedSessions = new WeakSet<Session>()
 

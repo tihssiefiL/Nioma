@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { ipcMain, dialog, BrowserWindow } from 'electron'
 import { PROJECT_IPC, PROJECT_PUSH } from '@nioma/protocol'
 import type {
   LinkedRootCandidate,
@@ -16,6 +15,8 @@ import {
   setLinkedRootMode,
 } from '../services/project-workspace'
 import { openInFileManager } from '../services/file-manager'
+import type { CoreIpcRouter } from '../core/ipc-router'
+import type { PlatformDialogs, PlatformOpener } from '../core/platform'
 import { assertWorkspaceReadable, workspaceRootOf } from '../services/workspace-authorization'
 import type { ProjectSessionStore, ProjectRecord } from '../services/project-session-store'
 
@@ -24,6 +25,9 @@ const PARENT_PICK_TTL_MS = 15 * 60 * 1000
 
 export function registerProjectIpc(
   store: ProjectSessionStore,
+  router: CoreIpcRouter,
+  dialogs: PlatformDialogs,
+  opener: PlatformOpener,
   /** 项目列表变化后通知上层（目录监听要跟着挂上/释放）。 */
   onProjectsChanged?: () => void,
   /** 终端关闭协调器：移除项目前先协调结束该项目终端。 */
@@ -49,10 +53,10 @@ export function registerProjectIpc(
     }
   }
 
-  ipcMain.handle(PROJECT_IPC.LIST, () => store.listProjects())
+  router.handle(PROJECT_IPC.LIST, () => store.listProjects())
 
-  ipcMain.handle(PROJECT_IPC.ADD, async () => {
-    const result = await dialog.showOpenDialog({
+  router.handle(PROJECT_IPC.ADD, async () => {
+    const result = await dialogs.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
       title: '选择已有项目文件夹',
     })
@@ -64,11 +68,11 @@ export function registerProjectIpc(
   })
 
   // 默认位置的展示值：不选位置时项目就建在这里，对话框要如实告诉用户。
-  ipcMain.handle(PROJECT_IPC.DEFAULT_PARENT, () => defaultProjectsRoot())
+  router.handle(PROJECT_IPC.DEFAULT_PARENT, () => defaultProjectsRoot())
 
   // 「创建空白项目」第一步：只挑项目文件夹，不建任何东西，用户取消就什么都不发生。
-  ipcMain.handle(PROJECT_IPC.PICK_PARENT, async (): Promise<ProjectParentPick | null> => {
-    const result = await dialog.showOpenDialog({
+  router.handle(PROJECT_IPC.PICK_PARENT, async (): Promise<ProjectParentPick | null> => {
+    const result = await dialogs.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
       title: '选择新项目的文件夹',
       buttonLabel: '使用此文件夹',
@@ -83,8 +87,8 @@ export function registerProjectIpc(
   })
 
   // 重新绑定工作区第一步：选新目录（原生选择框），只回传展示路径与一次性 token。
-  ipcMain.handle(PROJECT_IPC.PICK_WORKSPACE, async (): Promise<ProjectParentPick | null> => {
-    const result = await dialog.showOpenDialog({
+  router.handle(PROJECT_IPC.PICK_WORKSPACE, async (): Promise<ProjectParentPick | null> => {
+    const result = await dialogs.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
       title: '重新绑定项目工作区目录',
       buttonLabel: '使用此文件夹',
@@ -98,7 +102,7 @@ export function registerProjectIpc(
   })
 
   // 重新绑定 / 重新授权：只在当前安装由用户明确动作触发；取消不改变待授权状态。
-  ipcMain.handle(PROJECT_IPC.REBIND_WORKSPACE, (_event, id: unknown, input: unknown) => {
+  router.handle(PROJECT_IPC.REBIND_WORKSPACE, (_event, id: unknown, input: unknown) => {
     const project = requireProject(id)
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     const raw = input as { token?: unknown; useOriginal?: unknown; mode?: unknown }
@@ -137,7 +141,7 @@ export function registerProjectIpc(
     return updated
   })
 
-  ipcMain.handle(
+  router.handle(
     PROJECT_IPC.AUTHORIZE_LINK,
     (_event, id: unknown, linkId: unknown, mode: unknown) => {
       const project = requireProject(id)
@@ -154,7 +158,7 @@ export function registerProjectIpc(
     },
   )
 
-  ipcMain.handle(PROJECT_IPC.DENY_LINK, (_event, id: unknown, linkId: unknown) => {
+  router.handle(PROJECT_IPC.DENY_LINK, (_event, id: unknown, linkId: unknown) => {
     const project = requireProject(id)
     if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
     const target = project.linkedRoots?.find((item) => item.id === linkId)
@@ -170,7 +174,7 @@ export function registerProjectIpc(
   // 第二步：登记项目。选了位置（带 token）时直接使用所选文件夹作为项目目录；
   // 不选位置才在默认目录下新建同名文件夹。失败（位置被删、默认位置同名已存在）
   // 时 token 保留，用户改个名称就能重试。
-  ipcMain.handle(PROJECT_IPC.CREATE, (_event, input: unknown) => {
+  router.handle(PROJECT_IPC.CREATE, (_event, input: unknown) => {
     if (typeof input !== 'object' || input === null) throw new Error('参数错误')
     const { name, token } = input as { name?: unknown; token?: unknown }
     if (token !== undefined && (typeof token !== 'string' || !token)) throw new Error('参数错误')
@@ -187,7 +191,7 @@ export function registerProjectIpc(
     return project
   })
 
-  ipcMain.handle(PROJECT_IPC.REMOVE, async (_event, id: unknown): Promise<TerminalRemoveProjectResult> => {
+  router.handle(PROJECT_IPC.REMOVE, async (_event, id: unknown): Promise<TerminalRemoveProjectResult> => {
     if (typeof id !== 'string') throw new Error('参数错误')
     if (!store.getProject(id)) throw new Error('项目不存在')
     let released = 0
@@ -222,16 +226,16 @@ export function registerProjectIpc(
   })
 
   // 项目根目录直接打开：不来文件 IPC，那边要相对路径与授权解析；这里路径就是项目根。
-  ipcMain.handle(PROJECT_IPC.OPEN_IN_FILE_MANAGER, async (_event, id: unknown) => {
+  router.handle(PROJECT_IPC.OPEN_IN_FILE_MANAGER, async (_event, id: unknown) => {
     if (typeof id !== 'string') throw new Error('参数错误')
     const project = store.getProject(id)
     if (!project) throw new Error('项目不存在')
     assertWorkspaceReadable(project, '打开项目目录')
-    await openInFileManager(workspaceRootOf(project))
+    await openInFileManager(workspaceRootOf(project), opener)
     return true
   })
 
-  ipcMain.handle(PROJECT_IPC.SET_SKILL_REFS, (_event, id: unknown, names: unknown) => {
+  router.handle(PROJECT_IPC.SET_SKILL_REFS, (_event, id: unknown, names: unknown) => {
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) {
       throw new Error('技能列表参数错误')
@@ -241,7 +245,7 @@ export function registerProjectIpc(
 
   // 归档只改侧栏分组，不动 root：目录监听与文件授权都保持原样，所以这里
   // 不触发 onProjectsChanged。
-  ipcMain.handle(PROJECT_IPC.SET_ARCHIVED, (_event, id: unknown, archived: unknown) => {
+  router.handle(PROJECT_IPC.SET_ARCHIVED, (_event, id: unknown, archived: unknown) => {
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (typeof archived !== 'boolean') throw new Error('归档状态参数错误')
     return store.setProjectArchived(id, archived)
@@ -249,14 +253,12 @@ export function registerProjectIpc(
 
   // 改名只改显示名：root、授权与目录监听都不变（不触发 onProjectsChanged）；
   // 手机端下次拉 projects/list 拿到的就是新名字。
-  ipcMain.handle(PROJECT_IPC.RENAME, (_event, id: unknown, name: unknown) => {
+  router.handle(PROJECT_IPC.RENAME, (_event, id: unknown, name: unknown) => {
     if (typeof id !== 'string' || !id) throw new Error('参数错误')
     if (typeof name !== 'string') throw new Error('项目名称无效')
     const updated = store.renameProject(id, name)
     // 推给所有窗口：手机端改名时桌面侧栏也要立刻显示新名字（本地改名重复一次无害）。
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send(PROJECT_PUSH.RENAMED, updated)
-    }
+    router.broadcast(PROJECT_PUSH.RENAMED, updated)
     return updated
   })
 
@@ -279,7 +281,7 @@ export function registerProjectIpc(
   }
 
   // 只校验不落盘：授权确认框展示候选清单与拒绝原因。
-  ipcMain.handle(
+  router.handle(
     PROJECT_IPC.INSPECT_LINKS,
     (_event, id: unknown, paths: unknown): LinkedRootCandidate[] => {
       const project = requireProject(id)
@@ -288,12 +290,12 @@ export function registerProjectIpc(
   )
 
   // 原生选择器选文件/文件夹，返回候选清单（同 inspect）；取消返回空数组。
-  ipcMain.handle(
+  router.handle(
     PROJECT_IPC.PICK_LINKS,
     async (_event, id: unknown, kind: unknown): Promise<LinkedRootCandidate[]> => {
       const project = requireProject(id)
       if (kind !== 'file' && kind !== 'dir') throw new Error('参数错误')
-      const result = await dialog.showOpenDialog({
+      const result = await dialogs.showOpenDialog({
         title: kind === 'dir' ? '引用文件夹' : '引用文件',
         buttonLabel: '选择',
         properties:
@@ -305,7 +307,7 @@ export function registerProjectIpc(
   )
 
   // 用户确认后加入引用：mode=write 即人工授权读写，只读引用仅给读授权。
-  ipcMain.handle(
+  router.handle(
     PROJECT_IPC.ADD_LINKS,
     (_event, id: unknown, paths: unknown, mode: unknown) => {
       const project = requireProject(id)
@@ -317,7 +319,7 @@ export function registerProjectIpc(
     },
   )
 
-  ipcMain.handle(
+  router.handle(
     PROJECT_IPC.SET_LINK_MODE,
     (_event, id: unknown, linkId: unknown, mode: unknown) => {
       const project = requireProject(id)
@@ -335,7 +337,7 @@ export function registerProjectIpc(
     },
   )
 
-  ipcMain.handle(PROJECT_IPC.REMOVE_LINK, (_event, id: unknown, linkId: unknown) => {
+  router.handle(PROJECT_IPC.REMOVE_LINK, (_event, id: unknown, linkId: unknown) => {
     const project = requireProject(id)
     if (typeof linkId !== 'string' || !linkId) throw new Error('参数错误')
     const roots = removeLinkedRoot(project.linkedRoots, linkId)

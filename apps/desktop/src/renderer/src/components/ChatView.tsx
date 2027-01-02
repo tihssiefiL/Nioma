@@ -42,7 +42,10 @@ import {
   adoptPendingTurn,
   appendUserTurn,
   applyHistory,
+  applyHistoryPage,
   cancelPendingTurn,
+  mergeFullHistory,
+  prependHistoryPage,
   markConsulting,
   markLoaded,
   replaceWithHistory,
@@ -132,6 +135,7 @@ import {
   type WindowRange,
 } from '../lib/history-window'
 import { messageHeightCache } from '../lib/message-height-cache'
+import { createLazyHistoryIndex } from '../lib/chat-history-index'
 import type { ScrollAnchorRecord } from '@nioma/protocol'
 import { formatIpcError } from '../lib/ipc-error'
 import { recoveryStateFromMessages } from '../lib/recovery-state'
@@ -173,6 +177,9 @@ const EMPTY_STEPS: ToolStep[] = []
 const HISTORY_ROW_GAP = 14
 /** 尚无可信高度测量时，每条隐藏消息的默认估值。 */
 const HISTORY_ESTIMATE = DEFAULT_MESSAGE_HEIGHT
+/** O12 历史分页：首屏/向前翻页每次读取的轮次数。 */
+const HISTORY_PAGE_SIZE = 80
+const HISTORY_PAGE_MAX_PAGES = 500
 
 type PendingScroll =
   | {
@@ -346,16 +353,12 @@ export function ChatView(): React.JSX.Element {
     resolvedWindow.end < historyTotal
       ? Math.max(0, (prefixHeights[historyTotal] ?? 0) - (prefixHeights[resolvedWindow.end] ?? 0) - HISTORY_ROW_GAP)
       : 0
-  const historyIndex = useMemo(() => {
-    const map = new Map<string, number>()
-    historyMessages.forEach((message, index) => map.set(message.id, index))
-    return map
-  }, [historyMessages])
+  // O9：按需建立 id→下标索引，避免每次流式增量/历史变化都在渲染期重建整张 Map。
+  const historyIndexRef = useRef<ReturnType<typeof createLazyHistoryIndex<{ id: string }>> | null>(null)
+  if (!historyIndexRef.current) historyIndexRef.current = createLazyHistoryIndex<{ id: string }>()
 
   const activeSessionIdRef = useRef(activeSessionId)
   activeSessionIdRef.current = activeSessionId
-  const historyIndexRef = useRef(historyIndex)
-  historyIndexRef.current = historyIndex
   const historyMessagesRef = useRef(historyMessages)
   historyMessagesRef.current = historyMessages
   const historyTotalRef = useRef(historyTotal)
@@ -440,6 +443,14 @@ export function ChatView(): React.JSX.Element {
   const [continuing, setContinuing] = useState<string | null>(null)
   const continuingRef = useRef<string | null>(null)
   const [recoveryState, setRecoveryState] = useState<TurnRecoveryState | null>(null)
+  const [historyPageLoading, setHistoryPageLoading] = useState(false)
+  const historyPageBusyRef = useRef<string | null>(null)
+  const pendingRevealRef = useRef<{
+    sessionId: string
+    target: { messageId?: string; turnId?: string; assistantOnly?: boolean }
+    options: { highlight?: boolean; onDone?: () => void }
+  } | null>(null)
+  const pendingHistoryAnchorRef = useRef<{ messageId: string; offset: number } | null>(null)
   const recoveryStateRequestRef = useRef(0)
   const [recoveryRefreshNonce, setRecoveryRefreshNonce] = useState(0)
   const [stopping, setStopping] = useState(false)
@@ -1297,6 +1308,84 @@ export function ChatView(): React.JSX.Element {
     return () => window.clearTimeout(timer)
   }, [activeSessionId, recoveryState, status])
 
+  /** 读取更早一页历史并保持当前阅读锚点；返回是否实际加入了更早轮次。 */
+  async function loadOlderHistoryPage(): Promise<boolean> {
+    const sessionId = activeSessionIdRef.current
+    if (!sessionId) return false
+    const state = getSessionChat(sessionId)
+    if (!state?.loaded || !state.historyHasMore) return false
+    const api = window.nioma.session.historyPage
+    if (typeof api !== 'function') return false
+    if (historyPageBusyRef.current === sessionId) return false
+    const oldestTurnId = state.messages.find((message) => message.turnId)?.turnId
+    if (!oldestTurnId) return false
+    historyPageBusyRef.current = sessionId
+    setHistoryPageLoading(true)
+    try {
+      const element = scrollRef.current
+      const anchor = element ? captureViewportAnchor(element) : null
+      const epoch = sessionChatEpoch(sessionId)
+      const page = await api({ sessionId, limit: HISTORY_PAGE_SIZE, beforeTurnId: oldestTurnId })
+      if (sessionChatEpoch(sessionId) !== epoch) return false
+      if (!page) {
+        // 游标不在当前分支/记录被改写：回退完整历史加载一次，避免漏掉整段旧对话。
+        const turns = await window.nioma.session.history(sessionId)
+        if (sessionChatEpoch(sessionId) !== epoch) return false
+        updateSessionChat(sessionId, (current) => mergeFullHistory(current, turns))
+        if (anchor) pendingHistoryAnchorRef.current = { messageId: anchor.messageId, offset: anchor.offset }
+        return true
+      }
+      const added = page.turns.length
+      updateSessionChat(sessionId, (current) => prependHistoryPage(current, page.turns, page.hasMore))
+      if (anchor && added > 0) {
+        pendingHistoryAnchorRef.current = { messageId: anchor.messageId, offset: anchor.offset }
+      }
+      return added > 0
+    } catch {
+      return false
+    } finally {
+      if (historyPageBusyRef.current === sessionId) historyPageBusyRef.current = null
+      setHistoryPageLoading(false)
+    }
+  }
+
+  /** 跳转到尚未加载的旧轮次：按页补齐直到目标可用或没有更早历史。 */
+  async function loadAllRemainingHistory(sessionId: string): Promise<void> {
+    const api = window.nioma.session.historyPage
+    if (typeof api !== 'function') return
+    if (historyPageBusyRef.current === sessionId) return
+    historyPageBusyRef.current = sessionId
+    setHistoryPageLoading(true)
+    try {
+      const epoch = sessionChatEpoch(sessionId)
+      for (let pageIndex = 0; pageIndex < HISTORY_PAGE_MAX_PAGES; pageIndex += 1) {
+        const state = getSessionChat(sessionId)
+        if (!state?.historyHasMore) return
+        const oldestTurnId = state.messages.find((message) => message.turnId)?.turnId
+        if (!oldestTurnId) return
+        const page = await api({ sessionId, limit: HISTORY_PAGE_SIZE, beforeTurnId: oldestTurnId })
+        if (sessionChatEpoch(sessionId) !== epoch) return
+        if (!page) {
+          const turns = await window.nioma.session.history(sessionId)
+          if (sessionChatEpoch(sessionId) !== epoch) return
+          updateSessionChat(sessionId, (current) => mergeFullHistory(current, turns))
+          return
+        }
+        updateSessionChat(sessionId, (current) => prependHistoryPage(current, page.turns, page.hasMore))
+        if (page.turns.length === 0 && page.hasMore) return
+      }
+    } catch {
+      // 读取失败保持 hasMore，用户可重试或继续滚动触发。
+    } finally {
+      if (historyPageBusyRef.current === sessionId) historyPageBusyRef.current = null
+      setHistoryPageLoading(false)
+      // 加载失败时不能留下永远等待的跳转请求。
+      if (pendingRevealRef.current?.sessionId === sessionId && getSessionChat(sessionId)?.historyHasMore) {
+        pendingRevealRef.current = null
+      }
+    }
+  }
+
   useEffect(() => {
     if (!activeSessionId) return
     if (getSessionChat(activeSessionId)?.loaded) return
@@ -1309,8 +1398,18 @@ export function ChatView(): React.JSX.Element {
         // 恢复失败不阻断历史回填；最坏情况退回旧行为（等 run 结束后补全）。
       }
       try {
+        const pageApi = window.nioma.session.historyPage
+        if (typeof pageApi === 'function') {
+          const page = await pageApi({ sessionId, limit: HISTORY_PAGE_SIZE })
+          if (page) {
+            // 迟到的历史请求：若会话缓存已被淘汰/删除（代数变化），丢弃结果避免污染缓存。
+            updateSessionChatIfCurrent(sessionId, epoch, (state) =>
+              applyHistoryPage(state, page.turns, page.hasMore),
+            )
+            return
+          }
+        }
         const turns = await window.nioma.session.history(sessionId)
-        // 迟到的历史请求：若会话缓存已被淘汰/删除（代数变化），丢弃结果避免污染缓存。
         updateSessionChatIfCurrent(sessionId, epoch, (state) => applyHistory(state, turns))
       } catch (cause) {
         if (!updateSessionChatIfCurrent(sessionId, epoch, markLoaded)) return
@@ -1321,6 +1420,28 @@ export function ChatView(): React.JSX.Element {
       }
     })()
   }, [activeSessionId])
+
+  // 分页加载完成后恢复锚点，并重试因旧轮次尚未加载而挂起的跳转。
+  useEffect(() => {
+    if (!activeSessionId) return
+    const anchor = pendingHistoryAnchorRef.current
+    if (anchor) {
+      const anchorIndex = historyIndexRef.current?.getIndex(historyMessages).get(anchor.messageId)
+      if (anchorIndex !== undefined) {
+        pendingHistoryAnchorRef.current = null
+        cancelScrollAnimation()
+        pendingScrollRef.current = { kind: 'anchor', messageId: anchor.messageId, offset: anchor.offset }
+        followOutputRef.current = false
+        setShowJump(true)
+        setWindowForSession(activeSessionId, windowAroundIndex(anchorIndex, historyMessages.length))
+      }
+    }
+    const pending = pendingRevealRef.current
+    if (!pending || pending.sessionId !== activeSessionId) return
+    if (getSessionChat(activeSessionId)?.historyHasMore) return
+    pendingRevealRef.current = null
+    revealMessage(pending.target, pending.options)
+  }, [historyMessages, activeSessionId])
 
   /** 记录/返回当前视口顶部第一条历史消息作为阅读锚点。 */
   function captureViewportAnchor(
@@ -1338,7 +1459,7 @@ export function ChatView(): React.JSX.Element {
       if (rect.top >= containerBottom - 1) break
       const id = row.getAttribute('data-message-id')
       if (!id) continue
-      const index = historyIndexRef.current.get(id)
+      const index = historyIndexRef.current!.getIndex(historyMessagesRef.current).get(id)
       if (index === undefined) continue
       const offset = rect.top - containerTop
       const previous = lastAnchorRef.current
@@ -1586,14 +1707,28 @@ export function ChatView(): React.JSX.Element {
     const messages = historyMessagesRef.current
     const total = messages.length
     if (total <= 0) return false
-    let index = target.messageId ? historyIndexRef.current.get(target.messageId) : undefined
+    let index = target.messageId
+      ? historyIndexRef.current!.getIndex(messages).get(target.messageId)
+      : undefined
     if (index === undefined && target.turnId) {
       index = messages.findIndex(
         (message) =>
           message.turnId === target.turnId && (!target.assistantOnly || message.role === 'assistant'),
       )
     }
-    if (index === undefined || index < 0) return false
+    if (index === undefined || index < 0) {
+      // 目标在尚未分页加载的旧轮次里：先补齐历史，加载完成后由上面的 effect 重试。
+      if (
+        getSessionChat(sessionId)?.historyHasMore &&
+        typeof window.nioma.session.historyPage === 'function' &&
+        (target.messageId || target.turnId)
+      ) {
+        pendingRevealRef.current = { sessionId, target, options }
+        void loadAllRemainingHistory(sessionId)
+        return true
+      }
+      return false
+    }
     cancelScrollAnimation()
     followOutputRef.current = false
     setShowJump(true)
@@ -1780,7 +1915,7 @@ export function ChatView(): React.JSX.Element {
         }
         const settled = target.getBoundingClientRect().top - element.getBoundingClientRect().top
         const targetId = target.getAttribute('data-message-id') ?? ''
-        const targetIndex = historyIndexRef.current.get(targetId)
+        const targetIndex = historyIndexRef.current!.getIndex(historyMessagesRef.current).get(targetId)
         if (targetIndex !== undefined) {
           lastAnchorRef.current = { messageId: targetId, offset: settled, index: targetIndex }
           persistCurrentAnchor(element, { messageId: targetId, offset: settled })
@@ -2849,14 +2984,22 @@ export function ChatView(): React.JSX.Element {
                 aria-hidden="true"
               />
             ) : null}
-            {hiddenHistoryCount > 0 ? (
+            {hiddenHistoryCount > 0 || chat?.historyHasMore ? (
               <div className="history-more">
                 <Button
                   variant="ghost"
                   className="history-more-button"
-                  onClick={loadEarlierHistory}
+                  disabled={historyPageLoading}
+                  onClick={() => {
+                    if (hiddenHistoryCount > 0) loadEarlierHistory()
+                    else void loadOlderHistoryPage()
+                  }}
                 >
-                  加载更早的 {hiddenHistoryCount} 条消息
+                  {hiddenHistoryCount > 0
+                    ? `加载更早的 ${hiddenHistoryCount} 条消息`
+                    : historyPageLoading
+                      ? '正在加载更早的消息…'
+                      : '加载更早的消息'}
                 </Button>
               </div>
             ) : null}
@@ -3279,6 +3422,22 @@ const MessageArticle = memo(function MessageArticle({
   }
 
   // 追加指令属于当前轮，单独展示但不增加可回退的轮次。
+  // 运行中跟随输出滚到底部，长回复也要能看到刚追加的消息。结束后按提问、回答顺序回放。
+  const steerMessages = message.role === 'assistant' && toolSteps.map(step => {
+    if (step.name !== '追加指令' || step.status !== 'ok') return null
+    const text = (step.input as { text?: unknown } | null)?.text
+    if (typeof text !== 'string' || !text.trim()) return null
+    return (
+      <article key={step.id} className="message user steer-message" data-message-role="user">
+        <MessageAvatar role="user" />
+        <div className="message-body">
+          <div className="message-role">你 · 追加到本轮</div>
+          <div className="message-text">{text}</div>
+        </div>
+      </article>
+    )
+  })
+
   return (
     <article
       key={message.id}
@@ -3290,20 +3449,7 @@ const MessageArticle = memo(function MessageArticle({
       {...(message.turnId ? { 'data-turn-id': message.turnId } : {})}
       {...(turnNumber !== undefined ? { 'data-turn-number': turnNumber } : {})}
     >
-      {message.role === 'assistant' && toolSteps.map(step => {
-        if (step.name !== '追加指令' || step.status !== 'ok') return null
-        const text = (step.input as { text?: unknown } | null)?.text
-        if (typeof text !== 'string' || !text.trim()) return null
-        return (
-          <article key={step.id} className="message user steer-message" data-message-role="user">
-            <MessageAvatar role="user" />
-            <div className="message-body">
-              <div className="message-role">你 · 追加到本轮</div>
-              <div className="message-text">{text}</div>
-            </div>
-          </article>
-        )
-      })}
+      {!streaming && steerMessages}
       <MessageAvatar role={message.role} />
       <div className="message-body">
         <div className="message-role">
@@ -3486,6 +3632,7 @@ const MessageArticle = memo(function MessageArticle({
           {renderMessageActions()}
         </div>
       </div>
+      {streaming && steerMessages}
     </article>
   )
 })

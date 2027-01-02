@@ -633,10 +633,139 @@ describe('ExecutionRecordService', () => {
     writeFileSync(badPath, '{not-json', 'utf8')
     const afterCorrupt = createService(dir, { protection })
     await afterCorrupt.init()
-    expect(existsSync(badPath)).toBe(false)
+    // 惰性启动不在 init 扫描磁盘；首次查询才对账并把损坏清单隔离。
+    expect(existsSync(badPath)).toBe(true)
     expect((await afterCorrupt.getStats()).lastError).toBeTruthy()
+    expect(existsSync(badPath)).toBe(false)
     await afterCorrupt.dispose()
     await recovered.dispose()
+  })
+
+  it('惰性启动只加载索引：running 恢复与损坏隔离延后到首次查询', async () => {
+    const dir = makeDir()
+    const protection = fakeProtection()
+    const service = createService(dir, { protection })
+    await service.init()
+    service.ingest(
+      delta({
+        runId: 'running',
+        status: 'running',
+        events: [{ summary: event({ id: 'e1', summary: '已保存的步骤' }) }],
+      }),
+    )
+    service.ingest(
+      delta({
+        runId: 'done',
+        status: 'done',
+        finished: true,
+        events: [{ summary: event({ id: 'e2' }) }],
+      }),
+    )
+    await service.flushPending(true)
+    await service.dispose()
+
+    const runningPath = join(dir, 'runs', 's1', 'running.json')
+    const beforeEnvelope = readFileSync(runningPath, 'utf8')
+    const badPath = join(dir, 'runs', 's1', 'broken.json')
+    writeFileSync(badPath, '{not-json', 'utf8')
+
+    const lazy = createService(dir, { protection })
+    await lazy.init()
+    // 启动完成：不读清单内容，running 未改写、损坏文件未移动。
+    expect(readFileSync(runningPath, 'utf8')).toBe(beforeEnvelope)
+    expect(existsSync(badPath)).toBe(true)
+
+    const list = await lazy.list()
+    expect(list.items.map((item) => item.runId).sort()).toEqual(['done', 'running'])
+    expect(existsSync(badPath)).toBe(false)
+    expect(readFileSync(runningPath, 'utf8')).not.toBe(beforeEnvelope)
+    const recovered = await lazy.getSnapshot({ sessionId: 's1', runId: 'running' })
+    expect(recovered?.status).toBe('failed')
+    expect(recovered?.record?.recovered).toBe(true)
+    await lazy.dispose()
+  })
+
+  it('惰性启动加载轻量索引；索引缺失时首次查询完整重建并保留启动期新写入与正文', async () => {
+    const dir = makeDir()
+    const protection = fakeProtection()
+    const service = createService(dir, { protection })
+    await service.init()
+    await service.setSettings({ saveRequestBodies: true, saveResponseBodies: true, saveToolDetails: true })
+    for (const [runId, text] of [['r1', '旧记录正文一'], ['r2', '旧记录正文二']] as const) {
+      service.ingest(
+        delta({
+          runId,
+          status: 'done',
+          finished: true,
+          record: recordInfo({
+            protectedAtRest: true,
+            requestBodies: 'recorded',
+            responseBodies: 'recorded',
+            toolDetails: 'recorded',
+          }),
+          requests: [
+            {
+              meta: requestMeta(1, { hasPayload: true, payloadOmittedReason: undefined }),
+              payloadJson: JSON.stringify({ messages: [{ role: 'user', content: text }] }),
+            },
+          ],
+        }),
+      )
+    }
+    await service.flushPending(true)
+    await service.dispose()
+
+    // 删除索引模拟缺失/损坏，重启惰性启动后索引为空。
+    rmSync(join(dir, 'index.json'), { force: true })
+    const restarted = createService(dir, { protection })
+    await restarted.init()
+    expect(existsSync(join(dir, 'index.json'))).toBe(false)
+
+    // 启动期（尚未查询）先写入一条新记录并落盘。
+    restarted.ingest(
+      delta({
+        sessionId: 's2',
+        runId: 'fresh',
+        status: 'done',
+        finished: true,
+        events: [{ summary: event({ id: 'fresh-e1' }) }],
+      }),
+    )
+    await restarted.flushPending(true)
+
+    const list = await restarted.list()
+    expect(list.items.map((item) => `${item.sessionId}/${item.runId}`).sort()).toEqual([
+      's1/r1',
+      's1/r2',
+      's2/fresh',
+    ])
+    expect(existsSync(join(dir, 'index.json'))).toBe(true)
+    // 对账后的孤儿清理不能误删仍未扫描到的清单所引用的正文块。
+    const detail = await restarted.getRequestDetail({ sessionId: 's1', runId: 'r2', requestId: 1, view: 'messages' })
+    expect(detail?.text).toContain('旧记录正文二')
+    await restarted.dispose()
+  })
+
+  it('NIOMA_LAZY_EXECUTION_RECORDS=off 可回退为启动即全量扫描', async () => {
+    const dir = makeDir()
+    const protection = fakeProtection()
+    const service = createService(dir, { protection })
+    await service.init()
+    service.ingest(delta({ runId: 'r1', status: 'done', finished: true }))
+    await service.flushPending(true)
+    await service.dispose()
+
+    const badPath = join(dir, 'runs', 's1', 'broken.json')
+    writeFileSync(badPath, '{not-json', 'utf8')
+    process.env.NIOMA_LAZY_EXECUTION_RECORDS = 'off'
+    try {
+      const eager = createService(dir, { protection })
+      await eager.init()
+      expect(existsSync(badPath)).toBe(false)
+      await eager.dispose()
+    } finally {
+      delete process.env.NIOMA_LAZY_EXECUTION_RECORDS
+    }
   })
 
   it('支持数据结构版本迁移，遇到更新版本只读降级', async () => {
@@ -974,4 +1103,100 @@ describe('ExecutionRecordService', () => {
     expect(stats.bodyBytes).toBeLessThan(sharedSystem.length * 120)
     await service.dispose()
   })
+})
+
+
+it('diagnostics() 返回纯数字快照且不触发惰性磁盘对账', async () => {
+  const dir = makeDir()
+  const protection = fakeProtection()
+  const service = createService(dir, { protection })
+  await service.init()
+  service.ingest(delta({ runId: 'r1', status: 'done', finished: true }))
+  await service.flushPending(true)
+  await service.dispose()
+
+  const lazy = createService(dir, { protection })
+  await lazy.init()
+  const before = lazy.diagnostics()
+  expect(before.reconciled).toBe(false)
+  expect(before.indexedRecords).toBeGreaterThanOrEqual(0)
+  const snapshot = await lazy.getSnapshot({ sessionId: 's1', runId: 'r1' })
+  expect(snapshot?.status).toBe('done')
+  expect(lazy.diagnostics().reconciled).toBe(true)
+  await lazy.dispose()
+})
+
+
+it('增量校验快速路径：重启后未变更直接复用索引，新增/变更文件触发完整对账', async () => {
+  const dir = makeDir()
+  const protection = fakeProtection()
+  const service = createService(dir, { protection })
+  await service.init()
+  service.ingest(delta({ runId: 'r1', status: 'done', finished: true }))
+  await service.flushPending(true)
+  await service.dispose()
+
+  // 重启 1：首次查询对账并写入带 mtime 的索引。
+  const first = createService(dir, { protection })
+  await first.init()
+  expect(await first.list()).toMatchObject({ total: 1 })
+  expect(first.diagnostics().reconciled).toBe(true)
+  await first.dispose()
+
+  // 重启 2：文件未变，增量校验通过（不触发全量读取）；再外部新增一个记录文件。
+  const second = createService(dir, { protection })
+  await second.init()
+  expect(await second.list()).toMatchObject({ total: 1 })
+  await second.dispose()
+
+  const extraDir = join(dir, 'runs', 's1')
+  mkdirSync(extraDir, { recursive: true })
+  const now = Date.now()
+  const manifest = {
+    schemaVersion: 1,
+    sessionId: 's1',
+    runId: 'external',
+    startedAt: now,
+    finishedAt: now + 1,
+    status: 'done',
+    updatedAt: now + 1,
+    summary: {
+      totalDurationMs: 1,
+      modelRequests: 0,
+      toolCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      cacheHitRate: null,
+      cost: null,
+      status: 'done',
+      startedAt: now,
+      finishedAt: now + 1,
+    },
+    recordMeta: {
+      version: 1,
+      protectedAtRest: false,
+      requestBodies: 'not_recorded',
+      responseBodies: 'not_recorded',
+      toolDetails: 'not_recorded',
+      redactionEnabled: true,
+    },
+    events: [],
+    requests: [],
+  }
+  writeFileSync(
+    join(extraDir, 'external.json'),
+    JSON.stringify({ v: 1, encrypted: false, data: manifest }),
+  )
+
+  // 重启 3：目录出现未入索引的新文件，增量校验失败 → 完整对账并纳入。
+  const third = createService(dir, { protection })
+  await third.init()
+  const listed = await third.list()
+  expect(listed.total).toBe(2)
+  expect(listed.items.map((item) => item.runId).sort()).toEqual(['external', 'r1'])
+  await third.dispose()
 })

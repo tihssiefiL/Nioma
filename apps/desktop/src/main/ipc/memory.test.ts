@@ -1,14 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { MEMORY_IPC } from '@nioma/protocol'
 import type { MemoryViewer } from '../services/memory-scope'
 import { MemoryStore } from '../services/memory-store'
-
-const { handle } = vi.hoisted(() => ({ handle: vi.fn() }))
-vi.mock('electron', () => ({ ipcMain: { handle } }))
-
+import { createMemoryIpcRouter } from '../core/ipc-router'
 import { registerMemoryIpc } from './memory'
 
 let tempDir: string | null = null
@@ -21,20 +18,17 @@ const VIEWERS: Record<string, MemoryViewer> = {
 }
 
 function setup(): { store: MemoryStore; call: (channel: string) => (...args: unknown[]) => unknown } {
-  handle.mockClear()
   tempDir = mkdtempSync(join(tmpdir(), 'nioma-mem-ipc-'))
   const store = new MemoryStore(join(tempDir, 'memory.json'))
-  registerMemoryIpc(store, { resolveViewer: (sessionId) => VIEWERS[sessionId] })
-  const call = (channel: string) => {
-    const entry = handle.mock.calls.find(([name]) => name === channel)
-    if (!entry) throw new Error(`未注册的通道：${channel}`)
-    return entry[1] as (...args: unknown[]) => unknown
-  }
+  const router = createMemoryIpcRouter()
+  registerMemoryIpc(store, { router, resolveViewer: (sessionId) => VIEWERS[sessionId] })
+  const call = (channel: string) => (_event: unknown, ...args: unknown[]) =>
+    router.invoke(channel, ...args)
   return { store, call }
 }
 
 beforeEach(() => {
-  handle.mockReset()
+  // 每个测试自行创建内存路由。
 })
 
 afterEach(() => {

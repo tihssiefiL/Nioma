@@ -2,7 +2,11 @@ import {
   DIAGNOSTICS_RECENT_LIMIT,
   DIAGNOSTICS_SESSION_LIMIT,
   type DiagnosticsFailure,
+  type DiagnosticsIpcChannel,
   type DiagnosticsReport,
+  type DiagnosticsSearchIndex,
+  type DiagnosticsStartupPoint,
+  type DiagnosticsRendererStats,
   type SessionInfo,
   type TurnRecord,
 } from '@nioma/protocol'
@@ -16,7 +20,28 @@ export interface DiagnosticsDeps {
   startedAt: number
   runtime: string
   /** 运行时进程内的资源；运行时不可用时省略。 */
-  resources?: { backgroundJobsRunning: number; backgroundJobsTotal: number; shells: number }
+  resources?: {
+    backgroundJobsRunning: number
+    backgroundJobsTotal: number
+    shells: number
+    agentMemory?: {
+      rss: number
+      heapTotal: number
+      heapUsed: number
+      external: number
+      arrayBuffers: number
+    }
+  }
+  /** 搜索索引 worker 诊断；无数据时省略。 */
+  searchIndex?: DiagnosticsSearchIndex
+  /** 执行记录存储诊断；无数据时省略。 */
+  executionRecords?: NonNullable<DiagnosticsReport['executionRecords']>
+  /** 启动阶段时间线；无数据时省略。 */
+  startup?: { points: DiagnosticsStartupPoint[] }
+  /** 渲染层自报统计；无数据时省略。 */
+  rendererStats?: DiagnosticsRendererStats
+  /** IPC 载荷计数快照；无数据时省略。 */
+  ipc?: { channels: DiagnosticsIpcChannel[] }
   channels: number
   schedules: { total: number; enabled: number }
   sections: {
@@ -107,6 +132,11 @@ export function collectDiagnostics(deps: DiagnosticsDeps): DiagnosticsReport {
     },
     runtime: deps.runtime,
     ...(deps.resources ? { resources: deps.resources } : {}),
+    ...(deps.searchIndex ? { searchIndex: deps.searchIndex } : {}),
+    ...(deps.executionRecords ? { executionRecords: deps.executionRecords } : {}),
+    ...(deps.startup && deps.startup.points.length > 0 ? { startup: deps.startup } : {}),
+    ...(deps.rendererStats ? { rendererStats: deps.rendererStats } : {}),
+    ...(deps.ipc && deps.ipc.channels.length > 0 ? { ipc: deps.ipc } : {}),
     errorCodes: [...codes.entries()]
       .map(([code, value]) => ({ code, count: value.count, lastAt: value.lastAt }))
       .sort((a, b) => b.count - a.count || b.lastAt - a.lastAt),
@@ -114,6 +144,13 @@ export function collectDiagnostics(deps: DiagnosticsDeps): DiagnosticsReport {
       .sort((a, b) => b.at - a.at)
       .slice(0, DIAGNOSTICS_RECENT_LIMIT),
   }
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${Math.round(bytes)} B`
 }
 
 /** 摘要的 Markdown 形态：就是复制/导出的内容。 */
@@ -137,6 +174,48 @@ export function formatDiagnostics(report: DiagnosticsReport): string {
     ...(report.resources
       ? [
           `- 后台作业：运行中 ${report.resources.backgroundJobsRunning} / 共 ${report.resources.backgroundJobsTotal}；持久 shell：${report.resources.shells}`,
+          ...(report.resources.agentMemory
+            ? [
+                `- Agent 自报内存：RSS ${formatBytes(report.resources.agentMemory.rss)} / Heap ${formatBytes(report.resources.agentMemory.heapUsed)} / External ${formatBytes(report.resources.agentMemory.external)} / ArrayBuffers ${formatBytes(report.resources.agentMemory.arrayBuffers)}`,
+              ]
+            : []),
+        ]
+      : []),
+    ...(report.searchIndex
+      ? [
+          `- 搜索索引：${report.searchIndex.state}（${report.searchIndex.active ? 'worker 活动' : 'worker 空闲'}）；已索引 ${report.searchIndex.indexedSessions} / 待处理 ${report.searchIndex.pendingJobs} / 过期 ${report.searchIndex.staleSessions}${report.searchIndex.dbBytes !== undefined ? ` / 库 ${formatBytes(report.searchIndex.dbBytes)}` : ''}${report.searchIndex.workerMemory ? ` / worker 堆 ${formatBytes(report.searchIndex.workerMemory.heapUsed)}${report.searchIndex.workerMemory.sqlitePages !== undefined && report.searchIndex.workerMemory.sqlitePageSize !== undefined ? ` / SQLite ${report.searchIndex.workerMemory.sqlitePages} 页 × ${formatBytes(report.searchIndex.workerMemory.sqlitePageSize)}` : ''}` : ''}`,
+        ]
+      : []),
+    ...(report.rendererStats
+      ? [
+          `- 渲染层缓存：会话缓存 ${report.rendererStats.chatCacheSize} 个 / ${formatBytes(report.rendererStats.chatCacheWeight)}；高亮缓存 ${report.rendererStats.highlightEntries} 条；高度缓存 ${report.rendererStats.heightCacheSessions} 会话 / ${report.rendererStats.heightCacheEntries} 条；DOM 节点 ${report.rendererStats.domNodes}；可见消息 ${report.rendererStats.visibleMessages}`,
+        ]
+      : []),
+    ...(report.executionRecords
+      ? [
+          `- 执行记录：索引 ${report.executionRecords.indexedRecords} 条；缓存清单 ${report.executionRecords.cachedManifests}；Blob ${report.executionRecords.blobs} 个 / ${formatBytes(report.executionRecords.blobBytes)}；磁盘对账${report.executionRecords.reconciled ? '已完成' : '待首次查询触发'}`,
+        ]
+      : []),
+    ...(report.startup && report.startup.points.length > 0
+      ? [
+          '',
+          '## 启动阶段',
+          '',
+          ...report.startup.points.slice(0, 40).map(
+            (p) =>
+              `- ${p.phase}: ${Math.round(p.ms)} ms · RSS ${formatBytes(p.rss)} · Heap ${formatBytes(p.heapUsed)}`,
+          ),
+        ]
+      : []),
+    ...(report.ipc && report.ipc.channels.length > 0
+      ? [
+          '',
+          '## IPC 载荷（估算）',
+          '',
+          ...report.ipc.channels.slice(0, 8).map(
+            (item) =>
+              `- \`${item.channel}\` × ${item.count} · 累计 ${item.totalBytes} B · 最大 ${item.maxBytes} B`,
+          ),
         ]
       : []),
     '',

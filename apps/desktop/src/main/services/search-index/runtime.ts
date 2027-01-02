@@ -1,3 +1,4 @@
+import { getHeapStatistics } from 'node:v8'
 import type { SearchIndexEngine } from './engine'
 import type { InitRequest, MainToWorker, WorkerResult, WorkerToMain } from './messages'
 
@@ -174,6 +175,20 @@ export function createWorkerRuntime(options: WorkerRuntimeOptions): WorkerRuntim
         }
         reply(message.id, engine.stats())
         pushStatus()
+        return
+      }
+      case 'diagnostics': {
+        const heap = getHeapStatistics()
+        const memory = process.memoryUsage()
+        const sqlite = engine?.diagnostics?.() ?? {}
+        reply(message.id, {
+          heapUsed: heap.used_heap_size,
+          heapTotal: heap.total_heap_size,
+          external: memory.external,
+          arrayBuffers: memory.arrayBuffers,
+          rss: memory.rss,
+          ...sqlite,
+        })
         return
       }
       case 'shutdown': {
