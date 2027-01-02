@@ -75,7 +75,14 @@
     "measure:storage-handles": "bun run scripts/measure-handle-pressure-round18.ts",
     "benchmark:storage-r18": "bun run scripts/benchmark-storage-round18.ts",
     "e2e:encrypted-storage": "bun run scripts/e2e-encrypted-storage.ts",
-    "typecheck:eval": "bun run scripts/run-tool.ts bun-script scripts/typecheck-eval.ts"
+    "typecheck:eval": "bun run scripts/run-tool.ts bun-script scripts/typecheck-eval.ts",
+    "rust:fmt": "cargo fmt --manifest-path apps/nioma-core/Cargo.toml --all -- --check",
+    "rust:clippy": "cargo clippy --manifest-path apps/nioma-core/Cargo.toml --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --manifest-path apps/nioma-core/Cargo.toml --workspace",
+    "rust:build": "bun run scripts/build-rust.ts",
+    "rust:test:ts": "bun run scripts/run-tool.ts vitest run apps/desktop/src/main/rust-core",
+    "rust:check": "bun run rust:fmt && bun run rust:clippy && bun run rust:test && bun run rust:build && bun run rust:test:ts",
+    "perf:compare": "bun run scripts/rust-core-perf.ts"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.12.0",

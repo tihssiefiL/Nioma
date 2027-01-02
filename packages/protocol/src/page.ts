@@ -3,7 +3,7 @@
  *
  * 这里只放类型与常量，不 import Electron —— 主进程、runtime（utilityProcess）、
  * 渲染层与 vitest 共用同一份定义。能力实现见
- * `apps/desktop/src/main/services/page-session.ts`，纯策略见 `page-policy.ts`。
+ * `apps/desktop/src/main/ipc/electron-page-session.ts`，纯策略见 `page-policy.ts`。
  *
  * 命名约定：工具名是 `page_*`（与 `web_fetch` / `web_search` 同风格，都是
  * 「对象 + 动作」），宿主方法名是对应的 `pageXxx`。

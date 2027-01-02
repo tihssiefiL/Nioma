@@ -15,8 +15,8 @@ import { createServer } from 'node:http'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PageSessionService, pngSize } from '../../../../apps/desktop/src/main/services/page-session'
-import { registerPageScheme } from '../../../../apps/desktop/src/main/services/page-protocol'
+import { PageSessionService, pngSize } from '../../../../apps/desktop/src/main/ipc/electron-page-session'
+import { registerPageScheme } from '../../../../apps/desktop/src/main/ipc/electron-page-protocol'
 import { MockBrowserSession } from '../round24.3.1/mock-browser'
 
 registerPageScheme()

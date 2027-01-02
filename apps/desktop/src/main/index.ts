@@ -2,6 +2,7 @@ import { backgroundTest } from './bootstrap'
 import { startHangLog, tracePhase } from './services/hang-log'
 import { PiManager } from './services/pi-manager'
 import { registerPiSdk } from './ipc/pi-sdk'
+import { startExperimentalRustCore } from './rust-core/experiment'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, globalShortcut, ipcMain, nativeTheme, Notification, screen, shell, webContents } from 'electron'
@@ -493,6 +494,9 @@ app.whenReady().then(async () => {
   // 第二实例（未取得按数据目录隔离的单实例锁）不进入初始化：
   // 不创建 CredentialStore / 数据库 / 后台服务，不执行任何数据写入。
   if (!gotSingleInstanceLock) return
+  // R1：Rust Core 原型仅在显式实验开关下启动（NIOMA_RUST_CORE=1）；默认桌面行为不变。
+  // 启动失败只记录日志，不阻断桌面初始化，也不改变现有 IPC 路由与降级路径。
+  void startExperimentalRustCore()
   const piManager = new PiManager()
   await piManager.boot()
   // Electron 45 safeStorage：在主进程启动阶段异步初始化并缓存可用性/后端，

@@ -3326,3 +3326,10 @@ process.parentPort.on('message', (event: Electron.MessageEvent) => {
     runId: 'runtime',
   })
 })
+// 独立 Node 宿主（child_process.fork）异常退出（如被 SIGKILL）时 IPC 通道断开：
+// 运行时立即退出，避免成为孤儿进程继续占用内存与模型连接。
+if (typeof process.on === 'function' && typeof process.send === 'function') {
+  process.on('disconnect', () => {
+    process.exit(0)
+  })
+}

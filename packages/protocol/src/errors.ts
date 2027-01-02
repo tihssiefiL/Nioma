@@ -420,6 +420,20 @@ export const ERROR_CODES = {
   LINK_AUTHORIZATION_PENDING: '外部引用等待重新授权，请逐项选择只读或读写权限',
   /** 外部引用只有只读授权，写操作必须由用户重新授权为读写。 */
   LINK_READ_ONLY: '外部引用为只读授权，无法写入；请先授权该引用为读写',
+  // Rust Core（R1 协议契约）：与 packages/protocol/src/rust-core/contract.json 及 Rust nioma-protocol 逐项一致。
+  CORE_UNAVAILABLE: '核心服务不可用',
+  CORE_VERSION_UNSUPPORTED: '协议版本不兼容',
+  CORE_CANCELLED: '请求已取消',
+  CORE_TIMEOUT: '请求超时',
+  CORE_BUSY: '核心服务繁忙',
+  CORE_INVALID_REQUEST: '请求格式无效',
+  CORE_METHOD_NOT_FOUND: '方法不存在',
+  CORE_UNAUTHORIZED: '未授权访问核心服务',
+  CORE_NOT_READY: '核心服务尚未就绪',
+  CORE_SHUTTING_DOWN: '核心服务正在关闭',
+  CORE_NODE_HOST_UNAVAILABLE: 'Node Agent 宿主不可用',
+  CORE_NODE_HOST_FAILED: 'Node Agent 宿主异常退出',
+  CORE_FRAME_TOO_LARGE: '消息帧超过上限',
 } as const
 
 export type ErrorCode = keyof typeof ERROR_CODES

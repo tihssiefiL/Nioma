@@ -965,3 +965,26 @@ export type {
 
 export * from './pi-sdk'
 export type { ResourceGroup, ResourceValues, ResourcePoint, ResourceMarker, ResourceHistory } from './diagnostics'
+
+export {
+  RUST_CORE_PROTOCOL_VERSION,
+  RUST_CORE_MIN_CLIENT_VERSION,
+  RUST_CORE_NATIVE_METHODS,
+  RUST_CORE_PROXY_PREFIXES,
+  RUST_CORE_CAPABILITIES,
+  RUST_CORE_ERROR_CODES,
+  RUST_CORE_METHODS,
+  RUST_CORE_READ_ONLY_METHODS,
+  readRustCoreContract,
+  isRustCoreReadOnlyMethod,
+} from './rust-core'
+export type {
+  RustCoreErrorCode,
+  RustCoreContract,
+  RustCoreErrorPayload,
+  RustCoreEvent,
+  RustCoreHandshake,
+  RustCoreHealth,
+  RustCoreNodeHostStatus,
+  RustCoreDiagnostics,
+} from './rust-core'

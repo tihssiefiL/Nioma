@@ -1,0 +1,50 @@
+{
+  "protocolVersion": "0.1",
+  "minClientVersion": "0.1",
+  "nativeMethods": [
+    "core.hello",
+    "core.contract",
+    "core.ping",
+    "core.diagnostics",
+    "core.shutdown",
+    "core.cancel",
+    "core.nodeHost",
+    "health"
+  ],
+  "proxyPrefixes": [
+    "agent.",
+    "sessions.",
+    "projects.",
+    "files.",
+    "git.",
+    "todos.",
+    "memory.",
+    "schedules."
+  ],
+  "capabilities": [
+    "health",
+    "diagnostics",
+    "shutdown",
+    "cancel",
+    "events",
+    "node-agent-supervisor",
+    "transport:stdio",
+    "transport:uds",
+    "transport:named-pipe-reserved"
+  ],
+  "errorCodes": {
+    "CORE_UNAVAILABLE": "核心服务不可用",
+    "CORE_VERSION_UNSUPPORTED": "协议版本不兼容",
+    "CORE_CANCELLED": "请求已取消",
+    "CORE_TIMEOUT": "请求超时",
+    "CORE_BUSY": "核心服务繁忙",
+    "CORE_INVALID_REQUEST": "请求格式无效",
+    "CORE_METHOD_NOT_FOUND": "方法不存在",
+    "CORE_UNAUTHORIZED": "未授权访问核心服务",
+    "CORE_NOT_READY": "核心服务尚未就绪",
+    "CORE_SHUTTING_DOWN": "核心服务正在关闭",
+    "CORE_NODE_HOST_UNAVAILABLE": "Node Agent 宿主不可用",
+    "CORE_NODE_HOST_FAILED": "Node Agent 宿主异常退出",
+    "CORE_FRAME_TOO_LARGE": "消息帧超过上限"
+  }
+}
